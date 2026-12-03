@@ -1,0 +1,39 @@
+/.venv/
+__pycache__/
+*.py[cod]
+/.pytest_cache/
+/.codex/
+/graphify-out/
+
+# Local evidence and application state
+/data/*
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.xml
+*.ofx
+*.qfx
+*.csv
+*.tsv
+*.xlsx
+*.pdf
+
+# Local milestone validation and research containing account or trading data
+/docs/milestone-[2-8].md
+/docs/milestone-6-equity-follow-up.md
+/docs/milestone-10.md
+/docs/milestone-10b.md
+/docs/milestone-11.md
+/docs/milestone-11b.md
+/docs/milestone-12.md
+/docs/milestone-12b.md
+/docs/put-scanner-research-assessment.md
+
+# Local credentials
+.env
+.env.*
+*.pem
+*.key
+credentials.json

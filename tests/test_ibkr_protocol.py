@@ -1,0 +1,100 @@
+"""Exercise the pinned optional client and audit the messages SonicTrade sends on the wire."""
+
+import asyncio
+from importlib.util import find_spec
+import struct
+
+import pytest
+
+from engine.ibkr_connection import BrokerConnection
+from repository.user_store import BrokerEndpoint
+
+
+@pytest.mark.skipif(find_spec('ib_async') is None, reason='optional IBKR dependency absent')
+def test_read_only_socket_protocol():
+    async def scenario():
+        outbound = []
+        errors = []
+        finished = asyncio.Event()
+
+        async def gateway(reader, writer):
+            def send(*fields):
+                payload = ('\0'.join(map(str, fields)) + '\0').encode()
+                writer.write(struct.pack('>I', len(payload)) + payload)
+
+            async def frame():
+                size, = struct.unpack('>I', await reader.readexactly(4))
+                return await reader.readexactly(size)
+
+            try:
+                assert await reader.readexactly(4) == b'API\0'
+                assert (await frame()).startswith(b'v')
+                send(178, '20261127 10:00:00 UTC')
+                while True:
+                    parts = (await frame()).decode().rstrip('\0').split('\0')
+                    opcode = int(parts[0])
+                    outbound.append(opcode)
+                    if opcode == 71:  # Start API
+                        assert parts[2] == '12'
+                        send(9, 1, 100)
+                        send(15, 1, 'PAPER-A,PAPER-B')
+                    elif opcode == 61:  # Positions
+                        send(61, 3, 'PAPER-A', 2, 'TEST', 'OPT', '20991215', 10,
+                             'P', 100, '', 'USD', 'TEST PUT', 'TEST', -2, 1)
+                        send(62, 1)
+                    elif opcode == 62:  # Account summary
+                        req = parts[2]
+                        assert '$LEDGER:ALL' in parts[4]
+                        for account in ('PAPER-A', 'PAPER-B'):
+                            send(63, 1, req, account, 'BuyingPower', '100', 'CAD')
+                        send(63, 1, req, 'All', '$LEDGER-CashBalance', '0.00', 'GBP')
+                        send(63, 1, req, 'All', '$LEDGER-CashBalance', '100.25', 'USD')
+                        send(64, 1, req)
+                    elif opcode == 9:  # Contract details for exactly one conId
+                        req, con_id = parts[2:4]
+                        opt = con_id == '2'
+                        send(10, req, 'TEST', 'OPT' if opt else 'STK', '20991215' if opt else '',
+                             10 if opt else 0, 'P' if opt else '', 'SMART', 'USD', 'TEST', '', 'TEST',
+                             con_id, '.01', '100' if opt else '', '', 'SMART', '1', 1 if opt else 0,
+                             'Test stock', '', '', '', '', '', 'UTC', '', '', '', '0', '0',
+                             '0', 'TEST', 'STK', '', '', '', '1', '1', '1')
+                        send(52, 1, req)
+                    elif opcode == 1:  # Subscribe
+                        req, con_id = parts[2:4]
+                        send(58, 1, req, 3 if con_id == '1' else 4)
+                        send(1, 6, req, 66, '1.25', 10, 0)
+                        if con_id == '2':
+                            send(21, req, 83, 0, '.25', '-.5', 1, 0, 0, 0, 0, '10')
+                            send(4, 2, req, 10090, 'Partial subscription', '')
+                    else:
+                        assert opcode in (59, 2), f'Unexpected outbound message {opcode}'
+            except asyncio.IncompleteReadError:
+                pass
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                finished.set()
+
+        async with await asyncio.start_server(gateway, '127.0.0.1', 0) as server:
+            session = BrokerConnection(quote_seconds=.2)
+            try:
+                await session.connect(BrokerEndpoint(port=server.sockets[0].getsockname()[1]))
+                assert session.account_status == 'Synchronized', session.detail
+                assert session.book.accounts == ('PAPER-A','PAPER-B')
+                assert session.book.positions['PAPER-A',2][1] == -2
+                assert session.book.balances['All','$LEDGER-CashBalance','GBP'][0] == 0
+                assert ('PAPER-B', '$LEDGER-CashBalance', 'GBP') not in session.book.balances
+                await session.test_market(2)
+                assert session.test_status == 'Test finished', session.test_status
+                stock, option = session.quotes
+                assert (stock.mode, option.mode) == (3,4)
+                assert option.values['Delta','Model'].value == -.5
+                assert '10090' in option.message and session.state == 'Connected'
+            finally:
+                session.disconnect()
+            await asyncio.wait_for(finished.wait(), 2)
+            assert not errors
+            assert outbound == [71,61,62,9,9,59,1,1,2,2]
+    asyncio.run(scenario())
