@@ -35,16 +35,22 @@ class RiskObserver:
 def observe_risk(connection, *, account: str | None = None, underlying: str | None = None) -> RiskObserver:
     """Capture the current observer on its event loop. Never starts or refreshes a subscription."""
     book = connection.book
-    ready = (connection.connection_status == "Connected" and connection.account_status == "Synchronized"
+    connected = connection.connection_status == "Connected"
+    accounts = tuple(sorted({identifier for identifier in book.accounts if identifier.upper() not in {"ALL", "BASE"}}))
+    paper = {identifier for identifier in accounts if re.fullmatch(r"DU[0-9]+", identifier.upper())}
+    if connected and (account in paper or accounts and len(paper) == len(accounts)):
+        return RiskObserver("Paper session")
+    ready = (connected and connection.account_status == "Synchronized"
              and connection.sync_time is not None and book.positions_complete and book.summary_complete)
-    if not ready or not book.accounts:
+    if not ready or not accounts:
         return RiskObserver(connection.account_status if connection.account_status != "Synchronized" else "Unavailable")
 
-    accounts = tuple(sorted({identifier for identifier in book.accounts if identifier.upper() not in {"ALL", "BASE"}}))
-    if not accounts:
+    eligible = tuple(identifier for identifier in accounts if identifier not in paper)
+    if not eligible:
         return RiskObserver("Unavailable")
     if len(accounts) == 1 and account is None:
-        account = accounts[0]
+        account = eligible[0]
+    accounts = eligible
     if account not in accounts:
         return RiskObserver("Select broker account", accounts, synchronized=connection.sync_time)
 

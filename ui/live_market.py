@@ -7,9 +7,11 @@ from time import monotonic
 from nicegui import ui
 
 from engine.ibkr_connection import broker_connection
-from engine.live_market import candidate_summary, position_summary, wheel_gap
+from engine.live_market import MarketSelection, candidate_summary, position_summary, wheel_gap
 from repository.ibkr_api import FEED_MODES
 from ui.activity_controls import investor_table, money, panel, quantity_amount, table_columns
+from ui.market_handoff import send_to_risk
+from ui.option_picker import ContractPicker
 
 
 _NO_VALUE = "—"
@@ -143,7 +145,7 @@ def _wheel_card(wheel):
         )
 
 
-def _market_card(candidate, underlying, now):
+def market_quote_card(candidate, underlying, now):
     quote, item = candidate.quote, candidate.quote.contract
     with panel("IBKR option quote"):
         symbol = underlying.contract.symbol if underlying is not None else item.symbol
@@ -161,6 +163,11 @@ def _market_card(candidate, underlying, now):
             _mark(f"Spread · {item.currency}", quantity_amount(candidate.spread), _percent(candidate.spread_percent))
             _mark("IBKR delta", quantity_amount(candidate.delta))
             _mark("IBKR implied volatility", _iv(candidate.iv))
+            if item.right == "P" and candidate.break_even is not None:
+                _mark("Bid-based put break-even / share", _price(candidate.break_even, item.currency))
+            elif item.right == "C" and candidate.called_away is not None:
+                _mark("Strike + bid / share", _price(candidate.called_away, item.currency),
+                      "Option-only short call break-even")
         if candidate.status:
             ui.label(candidate.status).classes("st-muted text-sm")
         if underlying is not None:
@@ -169,6 +176,19 @@ def _market_card(candidate, underlying, now):
             prices = f"{quantity_amount(bid.value if bid else None)} / {quantity_amount(ask.value if ask else None)}"
             ui.label(f"Underlying bid / ask · {underlying.contract.currency} {prices}"
                      f" · {_quote_caption(underlying, now)}").classes("st-muted text-sm")
+            if last := underlying.current_value("Last", "", now):
+                ui.label(f"Underlying last · {_price(last.value, underlying.contract.currency)}"
+                         f" · Received {_when(last.received)}").classes("st-muted text-sm")
+
+
+def quote_details(quotes, now):
+    with ui.expansion("Quote details").classes("st-market-evidence w-full"):
+        ui.label("Receipt timestamps describe arrival at SonicTrade. "
+                 "Feed mode describes what IBKR supplied. "
+                 "Spread percentage divides the spread by the bid/ask midpoint."
+                 ).classes("st-muted text-sm px-4")
+        for quote in quotes:
+            _quote_evidence(quote, now)
 
 
 def _valuation(anchor, candidate, position):
@@ -194,7 +214,7 @@ def _wheel_valuation(wheel, candidate, underlying):
     with panel(f"Call against {basis}"):
         gap = wheel_gap(wheel, candidate, underlying)
         if gap is None:
-            ui.label("Enter the conId of a standard call on the lot’s underlying to compare a usable bid."
+            ui.label("Select a standard call on this lot’s underlying with a usable bid."
                      ).classes("st-muted text-sm")
             return
         with ui.element("div").classes("st-market-marks"):
@@ -204,7 +224,7 @@ def _wheel_valuation(wheel, candidate, underlying):
                  ).classes("st-muted text-sm")
 
 
-def _comparison(candidates, now, wheel, underlying):
+def _comparison(candidates, now, wheel, underlying, on_select, label):
     first = candidates[0].quote.contract
     gaps = {row.quote.contract.con_id: wheel_gap(wheel, row, underlying) for row in candidates} if wheel else {}
     columns = [("strike", "Strike", "right"), ("feed", "Feed / receipt", "left"), ("quote", "Bid / Ask", "right"),
@@ -238,14 +258,14 @@ def _comparison(candidates, now, wheel, underlying):
         for field in fields:
             if field["name"] in ("feed", "quote"):
                 field["sortable"] = False
-        investor_table(fields, rows, pagination=0)
+        investor_table(fields, rows, pagination=0, action=on_select, label=label)
         text = ("Put break-even is strike less bid. Credit / strike cash uses gross strike cash."
                 if first.right == "P" else "If called away is strike plus bid per share.")
         ui.label(f"Bid-based estimates exclude fees. {text} Quotes can change before execution.").classes("st-muted text-sm")
 
 
-def show_market(anchors=(), *, initial=None, wheel=None):
-    """Open a market check scoped to dated Flex options or a manually entered conId."""
+def show_market(anchors=(), *, initial=None, wheel=None, on_select=None):
+    """Find and compare stock options, optionally returning a selection to the caller."""
     choices = list(anchors)
     if initial is not None and initial not in choices:
         choices.insert(0, initial)
@@ -266,9 +286,40 @@ def show_market(anchors=(), *, initial=None, wheel=None):
     def changed(_=None):
         nonlocal batch, last_state
         batch = last_state = None
-        option_id.set_visibility(selected() is None)
+        show_picker = selected() is None
+        picker.root.set_visibility(show_picker)
+        if choose_other is not None:
+            choose_other.set_visibility(not show_picker)
         set_feedback("")
         render()
+
+    def transfer(selection):
+        if on_select is None:
+            send_to_risk(selection)
+        else:
+            dialog.close()
+            on_select(selection)
+
+    def select_quoted(quote_batch, option_id, mode):
+        try:
+            selection = MarketSelection.from_batch(quote_batch, option_id, mode)
+        except ValueError as exc:
+            set_feedback(str(exc))
+        else:
+            transfer(selection)
+
+    def use_selected():
+        if batch and len(batch.quotes) >= 2:
+            select_quoted(batch, batch.quotes[1].contract.con_id, feed.value)
+        elif qualified := picker.selected_quotes:
+            try:
+                selection = MarketSelection(*qualified, broker_connection.market_generation, feed.value)
+            except ValueError as exc:
+                set_feedback(str(exc))
+            else:
+                transfer(selection)
+        else:
+            set_feedback("Select a qualified strike, or check the quote for an advanced conId.")
 
     def render():
         nonlocal last_state
@@ -280,6 +331,8 @@ def show_market(anchors=(), *, initial=None, wheel=None):
             set_feedback("The IBKR session changed. Request a new quote to refresh this snapshot.")
         underlying = quotes[0] if quotes else None
         candidates = [candidate_summary(quote, now, underlying=underlying) for quote in quotes[1:]]
+        if use is not None:
+            use.set_enabled(not active and bool(candidates or picker.selected_quotes))
         position = position_summary(anchor, candidates[0], underlying, now) if anchor and candidates else None
         states = tuple((_quote_caption(quote, now), tuple(key for key, tick in quote.values.items()
                        if tick.value is not None and not tick.stale(quote.generation, now))) for quote in quotes)
@@ -297,45 +350,48 @@ def show_market(anchors=(), *, initial=None, wheel=None):
                     elif wheel:
                         _wheel_card(wheel)
                     if candidates:
-                        _market_card(candidates[0], underlying, now)
+                        market_quote_card(candidates[0], underlying, now)
             if candidates and was_comparison:
-                _comparison(candidates, now, wheel, underlying)
+                rendered_batch, mode = batch, feed.value
+                _comparison(
+                    candidates, now, wheel, underlying,
+                    lambda option_id: select_quoted(rendered_batch, option_id, mode),
+                    "Use in review" if on_select else "Review in Risk",
+                )
             if position:
                 _valuation(anchor, candidates[0], position)
             if candidates and wheel:
                 _wheel_valuation(wheel, candidates[0], underlying)
             if quotes:
-                with ui.expansion("Quote details").classes("st-market-evidence w-full"):
-                    ui.label("Receipt timestamps describe arrival at SonicTrade. "
-                             "Feed mode describes what IBKR supplied. "
-                             "Spread percentage divides the spread by the bid/ask midpoint."
-                             ).classes("st-muted text-sm px-4")
-                    for quote in quotes:
-                        _quote_evidence(quote, now)
+                quote_details(quotes, now)
 
     async def fetch(compare=False):
         nonlocal batch, was_comparison, active, last_state
-        if active is not None or was_closed:
+        if active is not None or was_closed or picker.active is not None:
             return
         anchor = selected()
-        if anchor:
-            con_id = anchor.option_id
-        else:
-            text = (option_id.value or "").strip()
-            if not (0 < len(text) <= 10 and text.isascii() and text.isdigit() and 0 < int(text) <= 2_147_483_647):
-                set_feedback("Enter a positive IBKR option conId.")
-                return
-            con_id = int(text)
+        con_id = anchor.option_id if anchor else picker.option_id
+        if con_id is None:
+            set_feedback("Find an underlying and select a qualified strike, or enter an advanced conId.")
+            return
         batch = last_state = None
         was_comparison = compare
+        active = asyncio.current_task()
         render()
         set_feedback("Finding comparable strikes and requesting quotes…" if compare else "Requesting IBKR quotes…")
         for control in controls:
             control.disable()
+        picker.set_enabled(False)
         spinner.set_visibility(True)
-        active = asyncio.current_task()
         try:
             batch = await broker_connection.market_batch(con_id, mode=feed.value, compare=compare)
+            if wheel and len(batch.quotes) >= 2:
+                stock, option = batch.quotes[:2]
+                if (stock.contract.con_id != wheel.underlying_id or option.contract.right != "C"
+                        or option.contract.currency != wheel.currency):
+                    batch = None
+                    set_feedback("Select a call on this Wheel lot’s underlying and currency.")
+                    return
             if not was_closed:
                 set_feedback(batch.message or batch.status)
                 render()
@@ -348,6 +404,9 @@ def show_market(anchors=(), *, initial=None, wheel=None):
                 spinner.set_visibility(False)
                 for control in controls:
                     control.enable()
+                picker.set_enabled(True)
+                if use is not None:
+                    use.set_enabled(bool((batch and len(batch.quotes) >= 2) or picker.selected_quotes))
 
     async def check_quote():
         await fetch()
@@ -360,40 +419,51 @@ def show_market(anchors=(), *, initial=None, wheel=None):
         was_closed = True
         if active is not None:
             active.cancel()
+        picker.close()
         timer.deactivate()
         dialog.delete()
 
     with ui.dialog() as dialog, ui.card().classes("st-panel st-market-dialog"):
         with ui.row().classes("w-full items-center justify-between no-wrap"):
             with ui.element("h2").classes("st-market-title"):
-                ui.label("Wheel market check" if wheel else "Market check")
+                title = "Wheel market check" if wheel else ("Choose market contract" if on_select else "Market check")
+                ui.label(title)
             ui.button(icon="close", on_click=dialog.close).props(
                 'flat round aria-label="Close market check"'
             ).classes("st-market-close")
-        ui.label("Position evidence comes from dated Flex statements. This check uses IBKR for quotes."
-                 ).classes("st-muted text-sm")
+        if initial or wheel:
+            ui.label("Position evidence comes from dated Flex statements. This check uses IBKR for quotes."
+                     ).classes("st-muted text-sm")
         with ui.row().classes("st-controls w-full"):
-            selector = None
+            selector = choose_other = None
             if choices:
                 options = {index: f"{item.label} · {item.through:%d %b %Y} · {item.account}"
                            if item.through and item.account else item.label for index, item in enumerate(choices)}
                 selector = ui.select(options, value=initial_index, label="Option from Flex", clearable=True,
                                      on_change=changed).props("outlined dense").classes("st-market-select")
-            option_id = ui.input("IBKR call conId" if wheel else "IBKR option conId", on_change=changed).props(
-                'outlined dense inputmode="numeric" maxlength="10" '
-                'hint="Find the numeric option conId in IBKR contract details or a Flex trade."'
-            ).classes("st-market-id")
-            option_id.set_visibility(initial_index is None)
-            option_id.on("keydown.enter", check_quote)
+                choose_other = ui.button("Choose another contract", on_click=lambda: selector.set_value(None)).props(
+                    "flat no-caps"
+                ).classes("st-market-secondary")
+                choose_other.set_visibility(initial_index is not None)
+        picker = ContractPicker(
+            changed, fixed_underlying=wheel.underlying_id if wheel else None,
+            underlying_label=f"{wheel.label} · {wheel.currency}" if wheel else "", right="C" if wheel else None,
+        )
+        picker.root.set_visibility(initial_index is None)
+        with ui.row().classes("st-controls st-market-actions w-full"):
             feed = ui.select(_FEED_OPTIONS, value=3, label="Requested feed",
                              on_change=changed).props("outlined dense").classes("st-market-feed")
-        with ui.row().classes("st-controls st-market-actions w-full"):
             check = ui.button("Check quote", icon="refresh", on_click=check_quote).props(
                 "no-caps" if initial else "outline no-caps"
             ).classes("st-market-primary" if initial else "st-market-secondary")
             compare = ui.button("Compare strikes", icon="compare_arrows", on_click=compare_strikes).props(
                 "outline no-caps" if initial else "no-caps"
             ).classes("st-market-secondary" if initial else "st-market-primary")
+            use = None
+            if on_select is not None:
+                use = ui.button("Use selected contract", on_click=use_selected).props("no-caps").classes(
+                    "st-market-primary"
+                )
             ui.link("IBKR connection settings", "/settings#ibkr-connection").classes("st-link text-sm")
         with ui.row().classes("w-full gap-2 items-center") as status_row:
             spinner = ui.spinner(size="sm").classes("text-primary")
@@ -401,9 +471,7 @@ def show_market(anchors=(), *, initial=None, wheel=None):
             feedback = ui.label().props('role="status" aria-live="polite"').classes("st-muted text-sm")
             status_row.set_visibility(False)
         result = ui.column().classes("w-full gap-3")
-        controls = [option_id, feed, check, compare]
-        if selector is not None:
-            controls.append(selector)
+        controls = [item for item in (feed, check, compare, selector, choose_other) if item is not None]
         render()
         timer = ui.timer(2, render)
     dialog.on("hide", release)

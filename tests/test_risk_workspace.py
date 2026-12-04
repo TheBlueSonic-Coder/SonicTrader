@@ -5,9 +5,11 @@ from decimal import Decimal
 import pytest
 
 from engine.broker_sources import BrokerSources, SourceError
+from engine.live_market import MarketSelection
 from engine.risk_holdings import share_exposure
 from engine.risk_workspace import RiskWorkspace
 from engine.statement_coverage import DateRange, verified_account_closures
+from repository.ibkr_api import Instrument, Quote
 from repository.sonictax_snapshot import read_history
 from test_equity_movements import _confirm, _legs
 from test_options_pnl import option
@@ -204,3 +206,25 @@ def test_investor_closure_applies_after_date_across_risk_and_preserves_history(d
     reopened.confirm_account_closure(view, "OLD", None)
     assert RiskWorkspace(history=reopened.view().history, ownership_path=reopened.user).expiry(cutoff, "USD").partial
     assert database.read_bytes() == original
+
+
+def test_market_contract_can_identify_new_stock_but_never_supplies_historical_positions(database, tmp_path):
+    statement(database, trades=[
+        option("open", MONDAY, "-2", "1", underlying="100", strike="30", put_call="P",
+               expiry="2026-02-20", ibOrderID="open", underlyingSymbol="OLD"),
+    ])
+    history = read_history(database)
+    workspace = RiskWorkspace(history=history, ownership_path=tmp_path / "user.sqlite")
+    cutoff, expiry = day(FRIDAY), date(2026, 2, 20)
+    stock = Quote(Instrument(700, "STK", "NEW", "USD", "", "", "", "", "NEW"))
+    option_quote = Quote(Instrument(770, "OPT", "NEW PUT", "USD", "20260220", "P", "40", "100", "NEW", 700))
+    transfer = MarketSelection(option_quote, stock, 1)
+    args = (cutoff, "USD", "700", expiry, Decimal("40"), 1, Decimal("1"))
+    manual, _, unknown = workspace.pretrade(*args)
+    review, holdings, identity = workspace.pretrade(*args, transfer)
+    assert unknown.conid is None and manual.underlying.before is None
+    assert identity.conid == "700" and holdings.long_shares == 0
+    assert review.as_of == cutoff and review.underlying.before == 0
+    assert (review.portfolio.before, review.portfolio.after, review.expected_gross_premium) == (6000, 10000, 100)
+    with pytest.raises(ValueError, match="selected standard put"):
+        workspace.pretrade(cutoff, "USD", "700", expiry, Decimal("41"), 1, None, transfer)

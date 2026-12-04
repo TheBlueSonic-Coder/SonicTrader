@@ -1,7 +1,7 @@
 """Session and data-quality regressions. All broker and investor data are synthetic."""
 
 import asyncio
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 import sqlite3
 from time import monotonic
@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from engine.ibkr_connection import BrokerConnection
-from repository.ibkr_api import AccountBook, IBKRAdapter, Instrument, Quote, _Callbacks, utcnow
+from repository.ibkr_api import AccountBook, IBKRAdapter, Instrument, Quote, UnderlyingChoice, _Callbacks, utcnow
 from repository.user_store import BrokerEndpoint, load_broker_endpoint, save_broker_endpoint
 from ui.ibkr_connection import _balance_rows, _quote_rows
 
@@ -51,6 +51,7 @@ class Fake:
         self.market_available = True
         self.pair = (contract('STK', 1), contract())
         self.subscriptions = self.cancellations = self.syncs = self.closes = 0
+        self.discovery_invalidations = 0
 
     async def open(self, endpoint):
         return 178
@@ -67,6 +68,9 @@ class Fake:
 
     def cancel_quotes(self, *, subscriptions_lost=False):
         self.cancellations += 1
+
+    def invalidate_contract_discovery(self):
+        self.discovery_invalidations += 1
 
     def close(self):
         self.closes += 1
@@ -404,6 +408,7 @@ def test_quote_provenance_rejects_mixed_modes_and_expired_observations():
 
 def _comparison_adapter(strikes):
     adapter = object.__new__(IBKRAdapter)
+    adapter._discovery_cache = {}
     stock, anchor = contract('STK', 1), contract()
     anchor.tradingClass = 'TEST'
 
@@ -461,6 +466,138 @@ def test_comparison_probes_no_more_than_ten_exact_strikes_per_side():
         assert sorted(probed) == [strike / 10 for strike in range(90, 111) if strike != 100]
         assert 'qualified 0 of 4' in message
 
+    asyncio.run(scenario())
+
+
+def test_discovery_keeps_only_exact_unambiguous_contracts_and_reuses_verified_series():
+    async def scenario():
+        adapter = object.__new__(IBKRAdapter)
+        adapter._discovery_cache = {}
+        adapter._next_symbol_search = 0
+        adapter._contract = SimpleNamespace
+        expiry = date(2099, 12, 15)
+        stock = contract('STK', 1)
+        stock.primaryExchange, stock.description = 'PRIMARY', 'Test stock'
+        requests = []
+
+        async def symbols(text):
+            assert text == 'TEST'
+            return [SimpleNamespace(contract=sample, derivativeSecTypes=derivatives) for sample, derivatives in (
+                (contract('IND', 7), ['OPT']), (contract('STK', 8), []), (stock, ['OPT']),
+            )]
+
+        def series(exchange, underlying_id, trading_class, multiplier, expirations):
+            return SimpleNamespace(exchange=exchange, underlyingConId=underlying_id, tradingClass=trading_class,
+                                   multiplier=multiplier, expirations=expirations, strikes={110, 120})
+
+        async def chains(*args):
+            assert args == ('TEST', '', 'STK', 1)
+            requests.append(('chains',))
+            return [
+                series('SMART', '1', 'TEST', '100', ['20991375', '20991215', '20001215']),
+                series('SMART', 99, 'TEST', '100', ['20991216']),
+                series('SMART', 1, 'TEST1', '100', ['20991217']),
+                series('SMART', 1, 'TEST', '50', ['20991218']),
+                series('OTHER', 1, 'TEST', '100', ['20991219']),
+            ]
+
+        def option(con_id, strike, under_id=1, **alternates):
+            item = contract(con_id=con_id)
+            item.strike, item.tradingClass, item.exchange = strike, 'TEST', 'SMART'
+            item.__dict__.update(alternates)
+            return SimpleNamespace(contract=item, underConId=under_id, validExchanges='SMART,OTHER')
+
+        anchor = option(102, 12)
+
+        async def details(request):
+            if hasattr(request, 'conId'):
+                requests.append(('id', request.conId))
+                if request.conId == 102:
+                    return [anchor]
+                assert request.conId == 1
+                return [SimpleNamespace(contract=stock)]
+            requests.append(('series', request.right))
+            assert request.lastTradeDateOrContractMonth == '20991215'
+            assert request.right == 'P' and request.tradingClass == 'TEST'
+            assert request.exchange == 'SMART' and request.currency == 'USD'
+            assert request.symbol == 'TEST' and request.multiplier == '100' and request.secType == 'OPT'
+            assert not hasattr(request, 'strike')
+            return [
+                option(101, 11), option(101, 11), anchor, option(103, 13, exchange='OTHER'),
+                option(104, 14), option(105, 14), option(106, 10, 99), option(107, 9, currency='CAD'),
+                option(108, 15, right='C'), option(109, 16, tradingClass='TEST1'),
+                option(110, 17, multiplier='50'), option(111, 18, lastTradeDateOrContractMonth='20991216'),
+                option(112, 19), option(112, 20),
+            ]
+
+        adapter._ib = SimpleNamespace(reqMatchingSymbolsAsync=symbols, reqContractDetailsAsync=details,
+                                      reqSecDefOptParamsAsync=chains)
+        assert await adapter.search_underlyings('TEST') == (UnderlyingChoice(1, 'TEST', 'USD', 'PRIMARY', 'Test stock'),)
+        assert await adapter.option_expirations(1) == (expiry,)
+        strikes = await adapter.option_strikes(1, expiry, 'P')
+        assert [(item.con_id, item.underlying_id, item.strike) for item in strikes] == [
+            (101, 1, '11'), (102, 1, '12'), (103, 1, '13'),
+        ]
+        assert requests == [('id', 1), ('chains',), ('series', 'P')]
+        assert await adapter.option_strikes(1, expiry, 'P') == strikes
+        compare, message = await adapter.resolve_comparison(102)
+        assert not message and [item.conId for item in compare] == [1, 102, 101, 103]
+        assert requests == [('id', 1), ('chains',), ('series', 'P'), ('id', 102), ('id', 1)]
+        adapter.invalidate_contract_discovery()
+        assert await adapter.option_expirations(1) == (expiry,)
+        assert requests[-2:] == [('id', 1), ('chains',)]
+
+    asyncio.run(scenario())
+
+
+def test_discovery_excludes_other_requests_and_invalidates_on_disconnect():
+    async def scenario():
+        session = BrokerConnection(Fake)
+        with pytest.raises(ValueError, match='Connect to IBKR'):
+            await session.search_underlyings('TEST')
+        await session.connect(BrokerEndpoint())
+        started = asyncio.Event()
+
+        async def slow_search(symbol):
+            assert symbol == 'TEST'
+            started.set()
+            await asyncio.Event().wait()
+
+        session._adapter.search_underlyings = slow_search
+        pending = asyncio.create_task(session.search_underlyings(' TEST '))
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await session.market_batch(2)).status == 'Busy'
+        with pytest.raises(ValueError, match='Another IBKR request'):
+            await session.option_expirations(1)
+        with pytest.raises(ValueError, match='unexpired expiration'):
+            await session.option_strikes(1, date(2000, 1, 1), 'P')
+        adapter = session._adapter
+        adapter.notice(2103, 'Market data farm disconnected:us')
+        with pytest.raises(ValueError, match='connection changed'):
+            await pending
+        assert session._discovery is None and adapter.discovery_invalidations == 1
+        with pytest.raises(ValueError, match='connection is unavailable'):
+            await session.option_expirations(1)
+        await session.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_discovery_timeout_releases_session(monkeypatch):
+    async def scenario():
+        session = BrokerConnection(Fake)
+        await session.connect(BrokerEndpoint())
+
+        async def blocked(_):
+            await asyncio.Event().wait()
+
+        session._adapter.search_underlyings = blocked
+        with pytest.raises(ValueError, match='contract lookup in time'):
+            await session.search_underlyings('TEST')
+        assert session.can_test
+        await session.shutdown()
+
+    monkeypatch.setattr('engine.ibkr_connection.CONTRACT_DISCOVERY_SECONDS', .01)
     asyncio.run(scenario())
 
 

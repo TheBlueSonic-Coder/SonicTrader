@@ -64,3 +64,22 @@ def test_synchronized_label_is_insufficient_without_both_end_markers(connection)
     connection.book.positions_complete = True
     connection.book.summary_complete = False
     assert not observe_risk(connection, account="DEMO1", underlying="100").cash
+
+
+def test_paper_positions_and_cash_never_enter_the_risk_observer(connection):
+    paper = "DU1234567"
+    connection.book.accounts = (paper,)
+    connection.book.positions[(paper, 100)] = connection.book.positions[("DEMO1", 100)]
+    connection.book.balances[(paper, "AvailableFunds", "USD")] = (Decimal("999999"), connection.sync_time)
+    paper_only = observe_risk(connection, account=paper, underlying="100")
+    assert paper_only.status == "Paper session"
+    assert not paper_only.accounts and paper_only.exact_shares is None and not paper_only.cash
+
+    connection.book.summary_complete = False
+    assert observe_risk(connection, underlying="100").status == "Paper session"
+    connection.book.summary_complete = True
+    connection.book.accounts = (paper, "DEMO2")
+    mixed = observe_risk(connection, underlying="100")
+    assert mixed.status == "Select broker account" and mixed.accounts == ("DEMO2",)
+    assert observe_risk(connection, account=paper, underlying="100").status == "Paper session"
+    assert observe_risk(connection, account="DEMO2", underlying="100").exact_shares == 25

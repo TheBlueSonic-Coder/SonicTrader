@@ -1,6 +1,7 @@
 """Exercise the pinned optional client and audit the messages SonicTrade sends on the wire."""
 
 import asyncio
+from datetime import date
 from importlib.util import find_spec
 import struct
 
@@ -11,8 +12,11 @@ from repository.user_store import BrokerEndpoint
 
 
 @pytest.mark.skipif(find_spec('ib_async') is None, reason='optional IBKR dependency absent')
-@pytest.mark.parametrize('compare', [False, True], ids=['diagnostic', 'nearby-strikes'])
-def test_read_only_socket_protocol(compare):
+@pytest.mark.parametrize('flow', ['diagnostic', 'nearby-strikes', 'discovery'])
+def test_read_only_socket_protocol(flow):
+    discover = flow == 'discovery'
+    compare = flow != 'diagnostic'
+
     async def scenario():
         outbound = []
         subscriptions = {}
@@ -28,6 +32,13 @@ def test_read_only_socket_protocol(compare):
             async def frame():
                 size, = struct.unpack('>I', await reader.readexactly(4))
                 return await reader.readexactly(size)
+
+            def contract_details(req, con_id, opt, strike, under):
+                send(10, req, 'TEST', 'OPT' if opt else 'STK', '20991215' if opt else '',
+                     strike if opt else 0, 'P' if opt else '', 'SMART', 'USD', 'TEST', '', 'TEST',
+                     con_id, '.01', '100' if opt else '', '', 'SMART', '1', under if opt else 0,
+                     'Test stock', '', '', '', '', '', 'UTC', '', '', '', '0', '0',
+                     '0', 'TEST', 'STK', '', '', '', '1', '1', '1')
 
             try:
                 assert await reader.readexactly(4) == b'API\0'
@@ -61,6 +72,13 @@ def test_read_only_socket_protocol(compare):
                             assert parts[8:11] == ['P', '100', 'SMART']
                             assert parts[12:15] == ['USD', '', 'TEST']
                             opt, strike = True, int(float(parts[7]))
+                            if discover:
+                                assert strike == 0, 'Expected one expiry/right request without a strike'
+                                for candidate, level in [(107, 7), (108, 8), (2, 10), (112, 12), (113, 13)]:
+                                    contract_details(req, candidate, True, level, 1)
+                                contract_details(req, 109, True, 9, 99)
+                                send(52, 1, req)
+                                continue
                             assert strike in (7, 8, 9, 11, 12, 13)
                             if strike == 9:  # Listed metadata does not guarantee a valid combination.
                                 send(4, 2, req, 200, 'No security definition', '')
@@ -68,12 +86,12 @@ def test_read_only_socket_protocol(compare):
                             if strike == 11:  # A returned contract can still be a different security.
                                 under = 99
                             con_id = str(100 + strike)
-                        send(10, req, 'TEST', 'OPT' if opt else 'STK', '20991215' if opt else '',
-                             strike if opt else 0, 'P' if opt else '', 'SMART', 'USD', 'TEST', '', 'TEST',
-                             con_id, '.01', '100' if opt else '', '', 'SMART', '1', under if opt else 0,
-                             'Test stock', '', '', '', '', '', 'UTC', '', '', '', '0', '0',
-                             '0', 'TEST', 'STK', '', '', '', '1', '1', '1')
+                        contract_details(req, con_id, opt, strike, under)
                         send(52, 1, req)
+                    elif opcode == 81:  # Stock symbol lookup
+                        req = parts[1]
+                        assert discover and parts[2:] == ['TEST']
+                        send(79, req, 1, 1, 'TEST', 'STK', 'PRIMARY', 'USD', 1, 'OPT', 'Test stock', '')
                     elif opcode == 78:  # Option series projections
                         req = parts[1]
                         assert compare and parts[2:] == ['TEST', '', 'STK', '1']
@@ -114,6 +132,14 @@ def test_read_only_socket_protocol(compare):
                 assert session.book.positions['PAPER-A',2][1] == -2
                 assert session.book.balances['All','$LEDGER-CashBalance','GBP'][0] == 0
                 assert ('PAPER-B', '$LEDGER-CashBalance', 'GBP') not in session.book.balances
+                if discover:
+                    lookup, = await session.search_underlyings('TEST')
+                    assert (lookup.con_id, lookup.symbol, lookup.exchange) == (1, 'TEST', 'PRIMARY')
+                    expiry, = await session.option_expirations(lookup.con_id)
+                    assert expiry == date(2099, 12, 15)
+                    strikes = await session.option_strikes(lookup.con_id, expiry, 'P')
+                    assert tuple(contract.con_id for contract in strikes) == (107, 108, 2, 112, 113)
+                    assert all(contract.underlying_id == 1 for contract in strikes)
                 if compare:
                     batch = await session.market_batch(2, compare=True)
                     assert batch.status == 'Partial', batch.message
@@ -125,6 +151,7 @@ def test_read_only_socket_protocol(compare):
                     assert session.test_status == 'Test finished', session.test_status
                     stock, option = session.quotes
                 assert (stock.mode, option.mode) == (3,4)
+                assert option.contract.underlying_id == stock.contract.con_id
                 assert option.values['Delta','Model'].value == -.5
                 assert '10090' in option.message and session.state == 'Connected'
             finally:
@@ -133,8 +160,11 @@ def test_read_only_socket_protocol(compare):
             assert not errors
             assert tuple(subscriptions.values()) == ((1, 2, 107, 108, 112, 113) if compare else (1, 2))
             assert cancellations == list(subscriptions)
-            prefix = [71, 61, 62, 9, 9]
-            if compare:
+            prefix = [71, 61, 62]
+            if discover:
+                prefix.extend([81, 9, 78, 9])
+            prefix.extend([9, 9])
+            if compare and not discover:
                 prefix.extend([78, 9, 9, 9, 9, 9, 9])
             assert outbound == prefix + [59] + [1] * len(subscriptions) + [2] * len(subscriptions)
     asyncio.run(scenario())

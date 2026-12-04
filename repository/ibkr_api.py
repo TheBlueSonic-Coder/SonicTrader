@@ -24,6 +24,9 @@ SIZE_TICKS = {0: 'Bid', 3: 'Ask', 69: 'Bid', 70: 'Ask'}
 MAX_COMPARISON_NEIGHBOURS = 2
 MAX_COMPARISON_PROBES_PER_SIDE = 10
 COMPARISON_QUALIFICATION_SECONDS = 7
+DISCOVERY_CACHE_SECONDS = 120
+DISCOVERY_CACHE_ENTRIES = 16
+DISCOVERY_SERIES_LIMIT = 1024
 GREEK_TICKS = {10: 'Bid', 11: 'Ask', 12: 'Last', 13: 'Model',
                80: 'Bid', 81: 'Ask', 82: 'Last', 83: 'Model'}
 
@@ -42,6 +45,34 @@ def number(value):
     return None
 
 
+def standard_equity_series(stock_symbol: str, trading_class: str) -> bool:
+    stock = ''.join(c for c in stock_symbol.upper() if c.isascii() and c.isalnum())
+    option = ''.join(c for c in trading_class.upper() if c.isascii() and c.isalnum())
+    return bool(stock) and stock == option
+
+
+def _expiry_day(value):
+    if isinstance(value, str) and len(value) == 8 and value.isascii() and value.isdigit():
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    return None
+
+
+@dataclass(frozen=True)
+class UnderlyingChoice:
+    con_id: int
+    symbol: str
+    currency: str
+    exchange: str
+    name: str = ''
+
+    @property
+    def label(self) -> str:
+        return ' · '.join(filter(None, (self.symbol, self.exchange, self.currency, self.name)))
+
+
 @dataclass(frozen=True)
 class Instrument:
     con_id: int
@@ -53,13 +84,14 @@ class Instrument:
     strike: str
     multiplier: str
     trading_class: str = ''
+    underlying_id: int | None = None
 
     @classmethod
-    def read(cls, contract):
+    def read(cls, contract, *, underlying_id=None):
         return cls(contract.conId, contract.secType, contract.localSymbol or contract.symbol,
                    contract.currency, contract.lastTradeDateOrContractMonth, contract.right,
                    str(contract.strike) if contract.secType == 'OPT' else '', contract.multiplier,
-                   getattr(contract, 'tradingClass', ''))
+                   getattr(contract, 'tradingClass', ''), underlying_id)
 
 
 @dataclass
@@ -234,6 +266,8 @@ class IBKRAdapter:
         self.summary_id = None
         self.streams = {}
         self._contracts = {}
+        self._discovery_cache = {}
+        self._next_symbol_search = 0.0
         self.market_available = True
 
     def _position(self, row):
@@ -276,6 +310,103 @@ class IBKRAdapter:
             raise ValueError(f'Expected one {kind} contract for conId {con_id}. Check the IBKR contract ID.')
         return matches[0]
 
+    async def search_underlyings(self, symbol: str) -> tuple[UnderlyingChoice, ...]:
+        wait = self._next_symbol_search - monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._next_symbol_search = monotonic() + 1.1
+        matches = await self._ib.reqMatchingSymbolsAsync(symbol)
+        if matches is None:
+            raise TimeoutError
+        choices = {}
+        for sample in matches:
+            contract = sample.contract
+            if contract.secType == 'STK' and contract.conId > 0 and 'OPT' in sample.derivativeSecTypes:
+                choices[contract.conId] = UnderlyingChoice(
+                    contract.conId, contract.symbol, contract.currency,
+                    contract.primaryExchange, getattr(contract, 'description', ''),
+                )
+        return tuple(sorted(choices.values(), key=lambda item: (item.symbol.upper() != symbol.upper(), item.label)))
+
+    def _discovery_cached(self, key):
+        cached = self._discovery_cache.get(key)
+        if cached is not None and monotonic() - cached[0] < DISCOVERY_CACHE_SECONDS:
+            return cached[1]
+        self._discovery_cache.pop(key, None)
+        return None
+
+    def _remember_discovery(self, key, result):
+        if len(self._discovery_cache) >= DISCOVERY_CACHE_ENTRIES:
+            self._discovery_cache.pop(next(iter(self._discovery_cache)))
+        self._discovery_cache[key] = monotonic(), result
+
+    def invalidate_contract_discovery(self):
+        self._discovery_cache.clear()
+
+    async def _standard_option_expirations(self, underlying_id: int):
+        key = ('expirations', underlying_id)
+        cached = self._discovery_cached(key)
+        if cached is not None:
+            return cached
+        stock = (await self._contract_by_id(underlying_id, 'STK')).contract
+        chains = await self._ib.reqSecDefOptParamsAsync(stock.symbol, '', stock.secType, stock.conId)
+        classes_by_day = {}
+        for chain in chains:
+            if (chain.exchange != 'SMART' or str(chain.underlyingConId) != str(stock.conId)
+                    or chain.multiplier != '100' or not standard_equity_series(stock.symbol, chain.tradingClass)):
+                continue
+            for item in chain.expirations:
+                day = _expiry_day(item)
+                if day is not None:
+                    classes_by_day.setdefault(day, set()).add(chain.tradingClass)
+        result = stock, {day: next(iter(classes)) for day, classes in classes_by_day.items() if len(classes) == 1}
+        self._remember_discovery(key, result)
+        return result
+
+    async def option_expirations(self, underlying_id: int) -> tuple[date, ...]:
+        _, classes_by_day = await self._standard_option_expirations(underlying_id)
+        today = date.today()
+        return tuple(sorted(day for day in classes_by_day if day >= today))
+
+    async def option_strikes(self, underlying_id: int, expiry: date, right: str) -> tuple[Instrument, ...]:
+        expiry_code = expiry.strftime('%Y%m%d')
+        key = ('strikes', underlying_id, expiry_code, right)
+        contracts = self._discovery_cached(key)
+        if contracts is None:
+            stock, classes_by_day = await self._standard_option_expirations(underlying_id)
+            trading_class = classes_by_day.get(expiry)
+            if trading_class is None:
+                raise ValueError('Choose an available expiration for this underlying.')
+            request = self._contract(symbol=stock.symbol, secType='OPT', exchange='SMART', currency=stock.currency,
+                                     lastTradeDateOrContractMonth=expiry_code, right=right, multiplier='100',
+                                     tradingClass=trading_class)
+            try:
+                rows = await self._ib.reqContractDetailsAsync(request)
+            except Exception as exc:
+                if getattr(exc, 'code', None) != 200:
+                    raise
+                rows = []
+            if len(rows) > DISCOVERY_SERIES_LIMIT:
+                raise ValueError('This expiration returned too many strikes. Choose a different expiration.')
+
+            by_strike = {}
+            con_id_strikes = {}
+            for row in rows:
+                if not self._matches_option_series(row, request, underlying_id):
+                    continue
+                contract = row.contract
+                strike = number(contract.strike)
+                if strike is None or strike <= 0:
+                    continue
+                by_strike.setdefault(strike, {})[contract.conId] = contract
+                con_id_strikes.setdefault(contract.conId, set()).add(strike)
+            unique = (next(iter(items.values())) for _, items in sorted(by_strike.items()) if len(items) == 1)
+            contracts = tuple(contract for contract in unique if len(con_id_strikes[contract.conId]) == 1)
+            for contract in contracts:
+                contract.exchange = 'SMART'
+            self._remember_discovery(key, contracts)
+        return tuple(Instrument.read(contract, underlying_id=underlying_id) for contract in contracts)
+
     async def resolve(self, option_id):
         option = await self._contract_by_id(option_id, 'OPT')
         expiry = option.contract.lastTradeDateOrContractMonth[:8]
@@ -293,6 +424,12 @@ class IBKRAdapter:
         if not anchor.tradingClass:
             return pair, 'IBKR omitted the anchor trading class. Showing the anchor contract.'
         expiry = anchor.lastTradeDateOrContractMonth[:8]
+        cached = self._discovery_cached(('strikes', stock.conId, expiry, anchor.right))
+        if cached is not None and any(
+            contract.conId == option_id and Instrument.read(contract) == Instrument.read(anchor)
+            for contract in cached
+        ):
+            return (*pair, *self._nearby_contracts(cached, anchor.strike)), ''
         try:
             async with asyncio.timeout(5):
                 chains = await self._ib.reqSecDefOptParamsAsync(stock.symbol, '', stock.secType, stock.conId)
@@ -319,9 +456,7 @@ class IBKRAdapter:
                 )
         except TimeoutError:
             timed_out = True
-        nearby = (*sorted(lower_matches.values(), key=lambda item: item.strike, reverse=True)[:MAX_COMPARISON_NEIGHBOURS],
-                  *sorted(higher_matches.values(), key=lambda item: item.strike)[:MAX_COMPARISON_NEIGHBOURS])
-        neighbours = tuple(sorted(nearby, key=lambda item: item.strike))
+        neighbours = self._nearby_contracts((*lower_matches.values(), *higher_matches.values()), anchor.strike)
         expected = min(len(lower), MAX_COMPARISON_NEIGHBOURS) + min(len(higher), MAX_COMPARISON_NEIGHBOURS)
         if timed_out:
             message = f'Nearby qualification timed out. Showing {len(neighbours)} qualified nearby strikes.'
@@ -330,6 +465,13 @@ class IBKRAdapter:
         else:
             message = ''
         return (*pair, *neighbours), message
+
+    @staticmethod
+    def _nearby_contracts(contracts, anchor_strike):
+        ordered = sorted(contracts, key=lambda contract: contract.strike)
+        lower = [contract for contract in ordered if contract.strike < anchor_strike][-MAX_COMPARISON_NEIGHBOURS:]
+        higher = [contract for contract in ordered if contract.strike > anchor_strike][:MAX_COMPARISON_NEIGHBOURS]
+        return (*lower, *higher)
 
     async def _comparison_side(self, stock, anchor, expiry, strikes, matches):
         """Probe only exact projected terms, nearest first, retaining partial results."""
@@ -354,21 +496,24 @@ class IBKRAdapter:
             rows = await self._ib.reqContractDetailsAsync(requested)
         except Exception:
             return None
-        matches = []
-        for row in rows:
-            contract = row.contract
-            if (row.underConId == stock.conId and contract.conId > 0
-                    and contract.conId not in (stock.conId, anchor.conId) and contract.secType == requested.secType
-                    and contract.symbol == requested.symbol
-                    and contract.currency == requested.currency and contract.right == requested.right
-                    and contract.lastTradeDateOrContractMonth[:8] == expiry and contract.strike == strike
-                    and contract.multiplier == requested.multiplier and contract.tradingClass == requested.tradingClass
-                    and (contract.exchange == 'SMART' or 'SMART' in row.validExchanges.split(','))):
-                matches.append(contract)
+        matches = [row.contract for row in rows if row.contract.conId != anchor.conId
+                   and row.contract.strike == strike and self._matches_option_series(row, requested, stock.conId)]
         if len(matches) != 1:
             return None
         matches[0].exchange = 'SMART'
         return matches[0]
+
+    @staticmethod
+    def _matches_option_series(row, requested, underlying_id):
+        contract = row.contract
+        return (
+            row.underConId == underlying_id and contract.conId > 0 and contract.conId != underlying_id
+            and contract.secType == requested.secType and contract.symbol == requested.symbol
+            and contract.currency == requested.currency and contract.right == requested.right
+            and contract.lastTradeDateOrContractMonth[:8] == requested.lastTradeDateOrContractMonth
+            and contract.multiplier == requested.multiplier and contract.tradingClass == requested.tradingClass
+            and (contract.exchange == 'SMART' or 'SMART' in (row.validExchanges or '').split(','))
+        )
 
     def subscribe(self, pair, quotes, mode):
         self._ib.reqMarketDataType(mode)

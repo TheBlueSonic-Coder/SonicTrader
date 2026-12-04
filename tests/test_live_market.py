@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from engine.ibkr_connection import MarketBatch
 from engine.live_market import (
-    MarketAnchor, WheelReference, candidate_summary, inventory_market_anchor, position_summary,
+    MarketAnchor, MarketSelection, WheelReference, candidate_summary, inventory_market_anchor,
+    market_premium, option_break_even, position_summary,
     strategy_market_anchor, wheel_gap, wheel_reference,
 )
 from engine.option_contracts import Contract
@@ -199,3 +201,48 @@ def test_wheel_reference_uses_verified_lot_and_discloses_its_basis(confirmed_cal
     assert wheel_reference(HoldingLot(row, None), "Imported", today=CUTOFF) is None
     origin.source.attributes["conid"] = "101"
     assert wheel_reference(lot, "Imported", today=CUTOFF) is None
+
+
+def test_risk_transfer_consumes_only_the_chosen_contract_in_memory(monkeypatch):
+    from ui import market_handoff
+
+    monkeypatch.setattr(market_handoff, "_pending", {})
+    stock = _stock()
+    anchor = _put(underlying_id=100)
+    candidate = _put(con_id=502, strike="52", underlying_id=100)
+    selection = MarketSelection.from_batch(MarketBatch((stock, anchor, candidate), generation=8), 502)
+    assert selection.option is candidate and selection.underlying is stock and selection.standard
+    opaque = market_handoff._store(selection, 1)
+    assert len(opaque) == 32 and opaque.isascii()
+    assert market_handoff._take(opaque, 2) == selection
+    assert market_handoff._take(opaque, 3) is None
+    expiring = market_handoff._store(selection, 10)
+    assert market_handoff._take(expiring, 131) is None
+    with pytest.raises(ValueError, match="selected contract"):
+        MarketSelection.from_batch(MarketBatch((stock, anchor)), 502)
+    with pytest.raises(ValueError, match="exact stock"):
+        MarketSelection(_put(underlying_id=101), stock, 1)
+
+
+@pytest.mark.parametrize("right,expected", [("P", "48.80"), ("C", "51.20")])
+def test_option_break_even_uses_the_investors_selected_premium(right, expected):
+    option = _put(right=right, underlying_id=100)
+    _obs(option, "Bid", ".80")
+    _obs(option, "Ask", "1.20")
+    selection = MarketSelection(option, _stock(), 1)
+    receipt = market_premium(selection, "Ask", now=NOW, generation=1)
+    assert receipt.value == D("1.20") and receipt.received == RECEIVED
+    assert option_break_even(right, selection.strike, receipt.value) == D(expected)
+    assert market_premium(selection, "Bid", now=NOW, generation=1).value == D(".80")
+
+
+@pytest.mark.parametrize("defect", ["old", "session changed", "frozen", "crossed", "mode mismatch", "nonstandard"])
+def test_unusable_receipts_are_never_reused_as_risk_premium(defect):
+    option = _put(mode=2 if defect == "frozen" else 1, underlying_id=100,
+                  multiplier="50" if defect == "nonstandard" else "100")
+    _obs(option, "Ask", ".75", age=60 if defect == "old" else 0, delayed=defect == "mode mismatch")
+    if defect == "crossed":
+        _obs(option, "Bid", ".80")
+    selection = MarketSelection(option, _stock(), 1)
+    generation = 2 if defect == "session changed" else 1
+    assert market_premium(selection, "Ask", now=NOW, generation=generation) is None

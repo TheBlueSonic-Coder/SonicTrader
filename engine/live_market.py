@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
 from fractions import Fraction
-from re import sub
+from typing import TYPE_CHECKING
 
 from engine.execution import EXECUTION_CONTEXT, broker_conid, fraction_decimal
 from engine.option_contracts import Contract, nonstandard_deliverable
@@ -13,7 +13,10 @@ from engine.strategy_options import OptionSlice, option_slices
 from engine.strategy_holdings import HoldingLot
 from engine.strategy_management import Position
 from engine.strategies import Strategies
-from repository.ibkr_api import Quote, number
+from repository.ibkr_api import MarketValue, Quote, number, standard_equity_series
+
+if TYPE_CHECKING:
+    from engine.ibkr_connection import MarketBatch
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,51 @@ class WheelReference:
     shares: Fraction
     break_even: Decimal
     basis_label: str = "Confirmed wheel break-even"
+
+
+@dataclass(frozen=True)
+class MarketSelection:
+    """The exact contract and market receipts from a completed quote batch."""
+
+    option: Quote
+    underlying: Quote
+    generation: int
+    requested_mode: int = 3
+
+    def __post_init__(self):
+        terms, stock = self.option.contract, self.underlying.contract
+        if (terms.kind != "OPT" or stock.kind != "STK" or terms.right not in ("P", "C")
+                or stock.con_id <= 0 or terms.con_id <= 0 or terms.underlying_id != stock.con_id
+                or terms.currency != stock.currency or _positive(number(terms.strike)) is None):
+            raise ValueError("IBKR did not verify the option and its exact stock underlying.")
+        if self.requested_mode not in (1, 2, 3, 4):
+            raise ValueError("Choose an IBKR market-data mode.")
+        try:
+            date.fromisoformat(terms.expiry[:8])
+        except ValueError:
+            raise ValueError("IBKR did not provide a valid option expiration.") from None
+
+    @classmethod
+    def from_batch(cls, batch: "MarketBatch", option_id: int, requested_mode: int = 3) -> "MarketSelection":
+        if not batch.quotes:
+            raise ValueError(batch.message or "IBKR did not return the contract.")
+        stock, *options = batch.quotes
+        option = next((quote for quote in options if quote.contract.con_id == option_id), None)
+        if option is None:
+            raise ValueError("IBKR did not return the selected contract in this quote batch.")
+        return cls(option, stock, batch.generation, requested_mode)
+
+    @property
+    def expiry(self) -> date:
+        return date.fromisoformat(self.option.contract.expiry[:8])
+
+    @property
+    def strike(self) -> Decimal:
+        return Decimal(self.option.contract.strike)
+
+    @property
+    def standard(self) -> bool:
+        return number(self.option.contract.multiplier) == 100 and _equity_series(self.option, self.underlying)
 
 
 @dataclass(frozen=True)
@@ -171,9 +219,7 @@ def _equity_series(quote: Quote, underlying: Quote | None) -> bool:
     terms = quote.contract
     if underlying is None or underlying.contract.kind != "STK" or terms.currency != underlying.contract.currency:
         return False
-    trading_class = sub(r"[^A-Z0-9]", "", terms.trading_class.upper())
-    stock_symbol = sub(r"[^A-Z0-9]", "", underlying.contract.symbol.upper())
-    return bool(trading_class and trading_class == stock_symbol)
+    return standard_equity_series(underlying.contract.symbol, terms.trading_class)
 
 
 def candidate_summary(quote: Quote, now: float, *, underlying: Quote | None = None) -> CandidateSummary:
@@ -203,9 +249,9 @@ def candidate_summary(quote: Quote, now: float, *, underlying: Quote | None = No
     status = "Ask unavailable. Bid-side figures use the bid alone." if ask is None else ""
     credit = bid * multiplier
     if terms.right == "P":
-        return CandidateSummary(*fields, credit, strike * multiplier, bid * 100 / strike, strike - bid,
+        return CandidateSummary(*fields, credit, strike * multiplier, bid * 100 / strike, option_break_even("P", strike, bid),
                                 status=status)
-    return CandidateSummary(*fields, credit, called_away=strike + bid, status=status)
+    return CandidateSummary(*fields, credit, called_away=option_break_even("C", strike, bid), status=status)
 
 
 def _matches(anchor: MarketAnchor, quote: Quote, underlying: Quote | None) -> bool:
@@ -218,6 +264,33 @@ def _matches(anchor: MarketAnchor, quote: Quote, underlying: Quote | None) -> bo
         and terms.expiry[:8] == contract.expiry.strftime("%Y%m%d") and terms.right == contract.put_call
         and number(terms.strike) == contract.strike and number(terms.multiplier) == contract.multiplier
     )
+
+
+def market_clock(selection: MarketSelection, now: float, generation: int) -> float:
+    return now if selection.generation == generation else float("inf")
+
+
+def market_premium(
+    selection: MarketSelection, side: str, *, now: float, generation: int,
+) -> MarketValue | None:
+    """Select a usable quoted side while retaining its receipt for attribution."""
+    quote = selection.option
+    if side not in ("Bid", "Ask") or quote.mode not in (1, 3) or not selection.standard:
+        return None
+    now = market_clock(selection, now, generation)
+    bid, ask = (_positive(_current(quote, name, now)) for name in ("Bid", "Ask"))
+    if bid is not None and ask is not None and bid > ask:
+        return None
+    value = bid if side == "Bid" else ask
+    return quote.current_value(side, "", now) if value is not None else None
+
+
+def option_break_even(right: str, strike: Decimal, premium: Decimal) -> Decimal:
+    """Expiry break-even per share for a short option excluding trading costs."""
+    if right not in ("P", "C") or _positive(strike) is None or not premium.is_finite() or premium < 0:
+        raise ValueError("Choose a put or call, a positive strike and a nonnegative premium.")
+    with localcontext(EXECUTION_CONTEXT):
+        return strike - premium if right == "P" else strike + premium
 
 
 def position_summary(
