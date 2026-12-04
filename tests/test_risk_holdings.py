@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from engine.risk_holdings import load_pretrade_holdings, pretrade_holdings
+from engine.risk_holdings import load_pretrade_holdings, pretrade_holdings, share_exposure
 from engine.risk_pretrade_context import dated_stock_positions, resolve_underlying
 from engine.risk_workspace import RiskWorkspace
 from repository.sonictax_snapshot import read_history
@@ -54,6 +54,9 @@ def test_stale_account_is_kept_separate_from_statement_only_verified_zero(databa
     assert clear.long_shares == 0 and clear.assigned_shares == 0 and clear.stock_cost == Decimal(0)
     assert stale.long_shares is None and stale.last_observed.long_shares == 12 and stale.through == day(THURSDAY)
     assert pretrade_holdings(state, underlying="100", currency="USD", account=stale.account_id).status == "Stale"
+    shares = share_exposure(report, 100)
+    assert shares.status == "Verified subtotal" and shares.existing == 0 and shares.combined == 100
+    assert shares.increase is None
 
 
 def test_exact_conid_blocker_hides_unknown_balance_without_contaminating_other_conids(database, tmp_path):
@@ -104,6 +107,9 @@ def test_verified_split_aliases_with_different_surviving_ids_have_no_combined_sh
     lot, = receiver.lots
     assert lot.shares == 8 and lot.shares_at_acquisition == 4
     assert lot.acquisition_account_id != receiver.account_id
+    comparison = share_exposure(report, 100)
+    assert comparison.status == "Separate accounts" and comparison.combined is None
+    assert {row.quantity for row in comparison.accounts} == {6, 8}
 
 
 def test_short_inventory_has_separate_share_and_proceeds_columns(database, tmp_path):
@@ -115,6 +121,8 @@ def test_short_inventory_has_separate_share_and_proceeds_columns(database, tmp_p
     assert report.status == "Verified"
     assert (report.long_shares, report.short_shares, report.assigned_shares, report.stock_cost) == (0, 3, 0, 0)
     assert report.current.short_proceeds == Decimal("59.4")
+    exposure = share_exposure(report, 100)
+    assert exposure.existing == -3 and exposure.combined == 97 and exposure.increase is None
 
 
 
@@ -184,8 +192,12 @@ def test_blocked_merger_shows_exact_broker_position_separately_from_holdings_rep
     assert observation.sources[0].locator.endswith("/OpenPositions/OpenPosition[1]")
     assert len(history[0]) == 4  # The summaries never become transactions.
 
-    other, = pretrade_holdings(source(database, tmp_path, NEXT_FRIDAY), underlying="200", currency="USD").accounts
-    assert other.long_shares == 3 and other.broker_position is None
+    checked = pretrade_holdings(source(database, tmp_path, NEXT_FRIDAY), underlying="200", currency="USD")
+    other, = checked.accounts
+    assert other.long_shares == 3 and other.broker_position.quantity == 500
+    comparison = share_exposure(checked, 100)
+    assert comparison.status == "Verified" and comparison.existing == 500 and comparison.combined == 600
+    assert comparison.increase == Decimal(".2") and comparison.accounts[0].replay_disagrees
     predecessor, = pretrade_holdings(source(database, tmp_path, NEXT_FRIDAY), underlying="100", currency="USD").accounts
     assert predecessor.broker_position is None
     assert not dated_stock_positions(history[1], day("2026-01-15"))
@@ -212,3 +224,19 @@ def test_dated_stock_summary_keeps_account_and_exact_security_identity(database)
     }
     assert "ambiguous" in resolve_underlying(history, cutoff, "NOVA").reason
     assert resolve_underlying(history, cutoff, "101").conid == "101"
+
+
+def test_dated_broker_count_survives_incomplete_portfolio_coverage(database, tmp_path):
+    statement(database, end=THURSDAY, account="MISSING", trades=[
+        trade("older", MONDAY, "5", "10", conid="101", symbol="NOVA"),
+    ])
+    statement(database, account="CURRENT", trades=[
+        trade("recent", MONDAY, "20", "10", conid="101", symbol="NOVA"),
+    ], open_positions=[_position(position="20")])
+    report = pretrade_holdings(source(database, tmp_path, NEXT_FRIDAY), underlying="101", currency="USD")
+    shares = share_exposure(report, 100)
+    assert report.status == "Partial" and report.current is None
+    assert shares.status == "Verified subtotal"
+    assert (shares.existing, shares.added, shares.combined, shares.increase) == (20, 100, 120, 5)
+    verified, = shares.accounts
+    assert verified.source == "IBKR Open Positions" and not verified.replay_disagrees

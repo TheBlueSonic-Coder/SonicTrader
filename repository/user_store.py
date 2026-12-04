@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 import sqlite3
 
@@ -99,6 +100,30 @@ def load_source_settings(path: Path) -> SourceSettings | None:
         if row is None or row[0] not in ('sonictax', 'standalone', 'sonictax-direct'):
             raise ValueError('The saved broker data source setting is invalid.')
         return SourceSettings(row[0], Path(row[1]) if row[1] else None)
+
+
+def load_account_closures(path: Path) -> dict[str, date]:
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)) as db:
+        validate_user_store(db)
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_closures'").fetchone():
+            return {}
+        return {account: date.fromisoformat(closed)
+                for account, closed in db.execute('SELECT broker_account, closed_on FROM account_closures')}
+
+
+def save_account_closure(path: Path, account: str, closed: date | None) -> None:
+    with write_user_store(path) as db:
+        db.execute('''CREATE TABLE IF NOT EXISTS account_closures (
+            broker_account TEXT PRIMARY KEY NOT NULL, closed_on TEXT NOT NULL
+        )''')
+        if closed is None:
+            db.execute('DELETE FROM account_closures WHERE broker_account=?', (account,))
+        else:
+            db.execute('''INSERT INTO account_closures VALUES (?, ?)
+                          ON CONFLICT(broker_account) DO UPDATE SET closed_on=excluded.closed_on''',
+                       (account, closed.isoformat()))
 
 
 def save_source_settings(path: Path, settings: SourceSettings) -> None:

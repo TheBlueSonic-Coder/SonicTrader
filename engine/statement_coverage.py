@@ -126,7 +126,7 @@ def assess_coverage(
     return Coverage(opened, covered, tuple(gaps), evidence, limitation)
 
 
-def verified_account_closures(history: History) -> dict[int, date]:
+def verified_account_closures(history: History, confirmed: dict[str, date] | None = None) -> dict[int, date]:
     """Resolve explicit closure dates against the full source, independent of a replay cutoff."""
     transactions, statements = history
     dates = defaultdict(set)
@@ -134,6 +134,10 @@ def verified_account_closures(history: History) -> dict[int, date]:
         if statement.closed.strip():
             dates[statement.account_id].add(broker_day(statement.closed))
     closures = {account: next(iter(days)) for account, days in dates.items() if len(days) == 1 and None not in days}
+    if confirmed:
+        for statement in statements:
+            if statement.account_id not in dates and statement.broker_account in confirmed:
+                closures[statement.account_id] = confirmed[statement.broker_account]
     if not closures:
         return {}
 

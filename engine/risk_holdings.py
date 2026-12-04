@@ -15,6 +15,7 @@ from engine.statement_coverage import Coverage, verified_account_closures, with_
 from engine.strategies import project_performance_history, underlying_identity
 from repository.sonictax_snapshot import History
 from repository.transfer_ownership import load_ownership
+from repository.user_store import load_account_closures
 
 
 AccountStatus = Literal["Verified", "Before opening", "Closed", "Stale", "Partial", "Unavailable"]
@@ -132,6 +133,54 @@ class PretradeHoldingsSource:
     broker_positions: dict[tuple[int, str], BrokerSharePosition] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class AccountShareCount:
+    account_id: int
+    conid: str
+    quantity: Fraction
+    source: Literal["IBKR Open Positions", "Holdings replay"]
+    replay_disagrees: bool = False
+
+
+@dataclass(frozen=True)
+class ShareExposure:
+    status: Literal["Verified", "Verified subtotal", "Separate accounts", "Unavailable"]
+    accounts: tuple[AccountShareCount, ...]
+    existing: Fraction | None
+    added: int
+    combined: Fraction | None
+    increase: Fraction | None
+
+
+def share_exposure(holdings: PretradeHoldings | None, delivered_shares: int) -> ShareExposure:
+    """Compare net shares using dated quantities, independently of cost and lot coverage."""
+    if holdings is None or not holdings.accounts:
+        return ShareExposure("Unavailable", (), None, delivered_shares, None, None)
+
+    active = tuple(item for item in holdings.accounts if item.status not in ("Before opening", "Closed"))
+    counts = []
+    for item in active:
+        if position := item.broker_position:
+            quantity = Fraction(position.quantity)
+            current = item.current
+            counts.append(AccountShareCount(
+                item.account_id, position.conid, quantity, "IBKR Open Positions",
+                replay_disagrees=current is not None and current.long_shares - current.short_shares != quantity,
+            ))
+        elif current := item.current:
+            counts.append(AccountShareCount(item.account_id, item.security_conid,
+                                           current.long_shares - current.short_shares, "Holdings replay"))
+    observed = tuple(counts)
+    if active and not observed:
+        return ShareExposure("Unavailable", (), None, delivered_shares, None, None)
+    if len({item.conid for item in observed if item.quantity}) > 1:
+        return ShareExposure("Separate accounts", observed, None, delivered_shares, None, None)
+    existing = sum((item.quantity for item in observed), Fraction())
+    status = "Verified" if len(observed) == len(active) else "Verified subtotal"
+    return ShareExposure(status, observed, existing, delivered_shares, existing + delivered_shares,
+                         delivered_shares / existing if existing > 0 else None)
+
+
 def load_pretrade_holdings(
     *, history: History, ownership_path: Path, as_of: date, closed_accounts: dict[int, date] | None = None,
 ) -> PretradeHoldingsSource:
@@ -139,7 +188,8 @@ def load_pretrade_holdings(
     transactions, statements = history
     options, equity = project_performance_history(transactions, statements, load_ownership(ownership_path), as_of)
     holdings = project_equity_holdings(equity, underlying_identity(options, equity), as_of, None)
-    closures = verified_account_closures(history) if closed_accounts is None else closed_accounts
+    closures = (verified_account_closures(history, load_account_closures(ownership_path))
+                if closed_accounts is None else closed_accounts)
     holdings = replace(holdings, coverage=with_account_closures(holdings.coverage, closures))
     return PretradeHoldingsSource(as_of, holdings, dated_stock_positions(statements, as_of))
 
@@ -237,7 +287,8 @@ def _holding_account(
             account, root, "Stale", through, coverage.limitation or "Verified holdings end before the selected date.",
             other, last_observed=observed, broker_position=broker_position,
         )
-    return PretradeHoldingAccount(account, root, "Verified", through, "", other, current=observed)
+    return PretradeHoldingAccount(account, root, "Verified", through, "", other, current=observed,
+                                 broker_position=broker_position)
 
 
 def pretrade_holdings(

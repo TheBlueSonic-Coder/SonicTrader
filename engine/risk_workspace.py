@@ -16,6 +16,7 @@ from engine.risk_pretrade import PutProposal, review_pretrade
 from engine.risk_pretrade_context import resolve_underlying
 from engine.risk_tail import summarize_tail
 from engine.statement_coverage import DateRange, verified_account_closures, with_account_closures
+from repository.user_store import load_account_closures
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class RiskWorkspace:
 
     def __init__(self, *, history, ownership_path):
         self.history = history
-        self._closed_accounts = verified_account_closures(history)
+        self._closed_accounts = verified_account_closures(history, load_account_closures(ownership_path))
 
         def load_risk_insights(*, as_of):
             model = load_insights(history=history, ownership_path=ownership_path, as_of=as_of)

@@ -7,6 +7,7 @@ import re
 from nicegui import ui
 
 from engine.ibkr_connection import broker_connection
+from engine.risk_holdings import share_exposure
 from engine.risk_observer import observe_risk
 from ui.activity_controls import chart_options, money, panel, quantity_amount
 from ui.broker_source import SOURCE_ERRORS
@@ -109,8 +110,9 @@ def _observer_panel(currency):
     account = None
     last_result = None
     dropdown_accounts = ()
-    with panel("Read-only IBKR account observation").classes("w-full"):
-        ui.label("This section uses a previously connected, synchronized IBKR session. It stays separate from the dated portfolio.").classes("st-muted text-sm")
+    with panel("Connected IBKR session").classes("w-full"):
+        ui.label("These figures belong to the connected session, which may be a paper account. "
+                 "Risk uses imported statements for portfolio calculations.").classes("st-muted text-sm")
         dropdown = ui.select({}, label="Connected broker account", clearable=True).props("dense outlined")
         dropdown.set_visibility(False)
         summary = ui.column().classes("w-full gap-1")
@@ -161,6 +163,70 @@ def _observer_panel(currency):
     return set_identity
 
 
+def _show_share_exposure(review, holdings, identity) -> None:
+    comparison = share_exposure(holdings, review.shares)
+    by_account = {item.account_id: item for item in comparison.accounts}
+    subtotal = comparison.status == "Verified subtotal"
+    with panel("Shares at the statement cutoff").classes("w-full"):
+        status = "Verified portfolio" if comparison.status == "Verified" else comparison.status
+        ui.label(f"{status} · {_day(review.as_of)}").classes("st-muted")
+        for label, value in (
+            ("Existing net shares" if not subtotal else "Existing net shares · verified subtotal", comparison.existing),
+            ("Additional shares if assigned", comparison.added),
+            ("Potential combined net shares" if not subtotal else "Verified subtotal plus assignment", comparison.combined),
+        ):
+            _metric(label, "Unavailable" if value is None else quantity_amount(value))
+        increase = "Unavailable" if comparison.increase is None else f"{comparison.increase:.2%}"
+        _metric("Increase in net share exposure", increase)
+        if subtotal:
+            ui.label("The subtotal covers the accounts listed below. The portfolio total is unavailable.").classes("st-muted")
+        elif comparison.status == "Separate accounts":
+            ui.label("The accounts use different surviving contract IDs. Review their share counts separately.").classes("st-muted")
+        elif holdings is None:
+            ui.label(identity.reason or "Share evidence is unavailable.").classes("st-muted")
+        elif not by_account and comparison.status == "Unavailable":
+            ui.label(holdings.reason).classes("st-muted")
+        if comparison.existing is not None:
+            ui.label("Net shares are long shares less short shares. The percentage uses a positive starting balance."
+                     ).classes("st-muted text-sm")
+        if holdings is None:
+            return
+
+        broker_counts = any(item.source == "IBKR Open Positions" for item in comparison.accounts)
+        if broker_counts or comparison.status != "Verified":
+            if comparison.accounts:
+                with ui.element("h3"):
+                    ui.label("Dated account holdings")
+            for index, item in enumerate(holdings.accounts, 1):
+                count = by_account.get(item.account_id)
+                if count is None:
+                    continue
+                position = item.broker_position
+                name = f"{position.symbol} · " if position and position.symbol else ""
+                _metric(f"{name}Account {index} · {count.source} · {_day(review.as_of)}", quantity_amount(count.quantity))
+                if position and item.reason:
+                    ui.label(f"Holdings replay · {item.reason}").classes("st-muted text-sm")
+                if count.replay_disagrees:
+                    ui.label("The dated share count differs from the holdings replay below.").classes("st-muted text-sm")
+        replay_differs = any(item.replay_disagrees for item in comparison.accounts)
+        if holdings.assigned_shares is not None and not replay_differs:
+            _metric("Long shares from verified put assignments", quantity_amount(holdings.assigned_shares))
+        elif broker_counts:
+            ui.label("Broker-reported balances provide share quantities. Cost basis, stock P&L and assignment origin "
+                     "depend on the separate holdings replay.").classes("st-muted text-sm")
+        with ui.expansion("Share coverage details").classes("w-full"):
+            for index, item in enumerate(holdings.accounts, 1):
+                _metric(f"Account {index} · {item.status}",
+                        _day(item.closed if item.status == "Closed" else item.through))
+                if item.reason:
+                    ui.label(item.reason).classes("st-muted text-sm")
+                stock = item.current or item.last_observed
+                if stock is not None:
+                    prefix = "Replay at cutoff" if item.current else f"Replay last observed {_day(stock.through)}"
+                    ui.label(f"{prefix} · {quantity_amount(stock.long_shares)} long · {quantity_amount(stock.short_shares)} short · "
+                             f"{quantity_amount(stock.assigned_shares)} from put assignments").classes("st-muted text-sm")
+
+
 def _comparison(review, holdings, identity, dark):
     currency = review.currency
     with ui.element("div").classes("st-grid st-kpis"):
@@ -168,6 +234,7 @@ def _comparison(review, holdings, identity, dark):
                               ("Proposed expiry", review.expiry)):
             _stats(caption, _amount_change(data.before, data.after, currency),
                    f"{data.status} · {_cash(data.added, currency)} added")
+    _show_share_exposure(review, holdings, identity)
     with ui.element("div").classes("st-grid"):
         with panel("Expiry concentration").classes("w-full"):
             rows = review.expiries
@@ -189,48 +256,10 @@ def _comparison(review, holdings, identity, dark):
             _metric("Additional gross strike cash", _cash(review.strike_cash, currency))
             _metric("Expected gross premium", _cash(review.expected_gross_premium, currency))
             _metric("Expected credit / strike", _share(review.expected_credit_rate))
-            _metric("Shares delivered if fully assigned", quantity_amount(review.shares))
             _metric("Proposed expiry share", f"{_share(review.expiry.share_before)} → {_share(review.expiry.share_after)}")
             if identity.reason:
                 ui.label(identity.reason).classes("st-attention")
             ui.label("Premium is a manual assumption before costs. Proposed terms use a standard 100-share deliverable.").classes("st-muted text-sm")
-    with panel("Shares at the statement cutoff").classes("w-full"):
-        if holdings is None:
-            ui.label(identity.reason or "Share evidence is unavailable.").classes("st-muted")
-        else:
-            broker_accounts = [(index, item) for index, item in enumerate(holdings.accounts, 1)
-                               if item.broker_position is not None]
-            if broker_accounts:
-                with ui.element("h3"):
-                    ui.label("IBKR Open Positions")
-                for index, item in broker_accounts:
-                    position = item.broker_position
-                    name = position.symbol or f"IBKR {position.conid}"
-                    side = "short shares" if position.quantity < 0 else "long shares" if position.quantity else "shares"
-                    _metric(f"{name} · {_day(position.as_of)} · Account {index}",
-                            f"{quantity_amount(position.quantity.copy_abs())} {side}")
-                    ui.label(f"Holdings replay · {item.reason}").classes("st-muted text-sm")
-                ui.label(
-                    "These broker-reported share counts cover the accounts listed above. "
-                    "Replay-derived cost basis, stock P&L and put-assignment origin are unavailable for these positions."
-                ).classes("st-muted text-sm")
-            else:
-                for label, value in (("Long shares", holdings.long_shares), ("Short shares", holdings.short_shares),
-                                     ("Long shares from verified put assignments", holdings.assigned_shares)):
-                    _metric(label, "Unavailable" if value is None else quantity_amount(value))
-                if holdings.reason:
-                    ui.label(holdings.reason).classes("st-muted")
-            with ui.expansion("Share coverage details").classes("w-full"):
-                for index, item in enumerate(holdings.accounts, 1):
-                    _metric(f"Account {index} · {item.status}",
-                            _day(item.closed if item.status == "Closed" else item.through))
-                    if item.reason:
-                        ui.label(item.reason).classes("st-muted text-sm")
-                    stock = item.current or item.last_observed
-                    if stock is not None:
-                        prefix = "At cutoff" if item.current else f"Last observed {_day(stock.through)}"
-                        ui.label(f"{prefix} · {quantity_amount(stock.long_shares)} long · {quantity_amount(stock.short_shares)} short · "
-                                 f"{quantity_amount(stock.assigned_shares)} from put assignments").classes("st-muted text-sm")
     _coverage(review.coverage, review.excluded_count, review.unknown_count)
     ui.label("The dated portfolio has no aligned settled-cash evidence for an uncommitted capital calculation.").classes("st-muted text-sm")
 
@@ -240,7 +269,7 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current):
     with panel("Review a proposed short put").classes("w-full"):
         ui.label(f"Statement cutoff {_day(day)} · portfolio accounts · {currency}").classes("st-muted")
         if day < date.today():
-            ui.label("The comparison uses dated positions. Current broker observations appear separately.").classes("st-muted text-sm")
+            ui.label("The comparison uses imported statements at the selected date.").classes("st-muted text-sm")
         with ui.row().classes("st-controls w-full"):
             fields = {}
             for key, label, props in (

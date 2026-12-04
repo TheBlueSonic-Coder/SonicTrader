@@ -1,12 +1,15 @@
 """Broker source setup, Settings, uploads, and analytics page state."""
 
 from collections.abc import Callable
+from datetime import date
 import sqlite3
 
 from nicegui import app, run, ui
 
 from engine.broker_sources import SourceError, SourceMode, SourceView, list_database_locations, sources
 from engine.market_research import connect_archive, disconnect_archive, inspect_archive, load_research
+from engine.statement_coverage import verified_account_closures
+from repository.user_store import load_account_closures
 from ui.activity_controls import activity_header, panel, source_caption
 from ui.ibkr_connection import connection_panel
 
@@ -171,6 +174,67 @@ async def _research_settings():
         path.on_value_change(lambda _: invalidate())
 
 
+async def _account_lifecycle_settings(view: SourceView) -> None:
+    account_ids = {row.broker_account: row.account_id for row in view.history[1] if row.broker_account}
+    if not account_ids:
+        return
+    saved = await run.io_bound(load_account_closures, sources.user)
+    broker = await run.io_bound(verified_account_closures, view.history)
+    effective = await run.io_bound(verified_account_closures, view.history, saved)
+
+    with panel('Account lifecycle'):
+        ui.label('Confirm a closure date for an account whose IBKR statements do not establish one. '
+                 'Its history stays available for research.').classes('st-muted')
+        labels = {account: f'Account {index} · {account[-4:]}'
+                  for index, account in enumerate(sorted(account_ids, key=account_ids.get), 1)}
+        with ui.row().classes('st-controls w-full'):
+            account = ui.select(labels, value=next(iter(labels)), label='Broker account').props('outlined dense')
+            closed = ui.checkbox('Permanently closed')
+            cutoff = ui.input('Closure date').props('type=date stack-label dense outlined')
+            save = ui.button('Save account status').props('unelevated no-caps')
+        status = ui.label().classes('st-muted').props('aria-live="polite"')
+
+    def show_account() -> None:
+        account_id = account_ids[account.value]
+        documented = broker.get(account_id)
+        confirmed = saved.get(account.value)
+        value = documented or confirmed
+        closed.set_value(value is not None)
+        cutoff.set_value(value.isoformat() if value else '')
+        closed.set_enabled(documented is None)
+        cutoff.set_enabled(documented is None and value is not None)
+        save.set_enabled(documented is None)
+        if documented:
+            status.set_text(f'Closed {documented:%d %b %Y} · IBKR statement')
+        elif confirmed and effective.get(account_id) == confirmed:
+            status.set_text(f'Closed {confirmed:%d %b %Y} · Investor confirmation')
+        elif confirmed:
+            status.set_text('The saved closure date conflicts with the current broker evidence.')
+        else:
+            status.set_text('No confirmed closure date.')
+
+    async def save_status() -> None:
+        selected = account.value
+        try:
+            value = date.fromisoformat(cutoff.value or '') if closed.value else None
+        except ValueError:
+            status.set_text('Enter the confirmed closure date.')
+            return
+        save.disable()
+        try:
+            await run.io_bound(sources.confirm_account_closure, view, selected, value)
+        except SOURCE_ERRORS as exc:
+            status.set_text(str(exc))
+            save.enable()
+        else:
+            ui.navigate.to('/settings')
+
+    account.on_value_change(show_account)
+    closed.on_value_change(lambda: cutoff.set_enabled(closed.value and account_ids[account.value] not in broker))
+    save.on_click(save_status)
+    show_account()
+
+
 async def settings_page(*, setup: bool = False) -> None:
     view = await run.io_bound(sources.view)
     if setup and view.mode is not None:
@@ -216,6 +280,7 @@ async def settings_page(*, setup: bool = False) -> None:
             status = ui.label().classes('st-muted break-all').props('aria-live="polite"')
             save = ui.button('Continue' if setup else 'Save source', on_click=lambda: switch()).props('unelevated no-caps')
         if not setup:
+            await _account_lifecycle_settings(view)
             await _research_settings()
             await connection_panel(sources.user)
 

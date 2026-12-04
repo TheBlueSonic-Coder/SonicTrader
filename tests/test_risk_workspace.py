@@ -4,6 +4,8 @@ from decimal import Decimal
 
 import pytest
 
+from engine.broker_sources import BrokerSources, SourceError
+from engine.risk_holdings import share_exposure
 from engine.risk_workspace import RiskWorkspace
 from engine.statement_coverage import DateRange, verified_account_closures
 from repository.sonictax_snapshot import read_history
@@ -159,3 +161,46 @@ def test_unverified_closure_keeps_original_coverage_requirements(database, tmp_p
     exposure = workspace.expiry(cutoff, "USD")
     assert exposure.partial and exposure.coverage[0].status == "Unavailable"
     assert workspace.overview(cutoff, "USD", day(THURSDAY)).performance.tail.partial
+
+
+def test_investor_closure_applies_after_date_across_risk_and_preserves_history(database, tmp_path):
+    statement(database, end=FRIDAY, account="OLD", trades=[
+        trade("legacy", MONDAY, "5", "10", symbol="DEMO100"),
+        option("legacy-put", MONDAY, "-1", "1", put_call="P", ibOrderID="legacy", expiry=FRIDAY),
+        option("legacy-close", THURSDAY, "1", "0", put_call="P", event="Close", expiry=FRIDAY),
+    ])
+    statement(database, account="CURRENT", trades=[
+        trade("stock", NEXT_MONDAY, "200", "10", symbol="DEMO100"),
+        option("open-put", NEXT_MONDAY, "-1", "1", conid="501", put_call="P", expiry="2026-02-20", ibOrderID="current"),
+    ])
+    sources = BrokerSources(database, tmp_path / "broker.sqlite", tmp_path / "user.sqlite")
+    previous_view = sources.view()
+    original = database.read_bytes()
+    cutoff = day(NEXT_FRIDAY)
+    split = day(NEXT_MONDAY)
+    baseline = RiskWorkspace(history=previous_view.history, ownership_path=sources.user)
+    assert baseline.expiry(cutoff, "USD").partial
+    assert baseline.overview(cutoff, "USD", split).performance.tail.partial
+    with pytest.raises(SourceError, match="conflicts"):
+        sources.confirm_account_closure(previous_view, "OLD", day(MONDAY))
+    sources.confirm_account_closure(previous_view, "OLD", day(FRIDAY))
+    assert sources.revision != previous_view.revision
+    with pytest.raises(SourceError, match="Reload"):
+        sources.confirm_account_closure(previous_view, "OLD", None)
+
+    reopened = BrokerSources(database, sources.broker, sources.user)
+    view = reopened.view()
+    workspace = RiskWorkspace(history=view.history, ownership_path=reopened.user)
+    assert not workspace.expiry(cutoff, "USD").partial
+    assert workspace.expiry(cutoff, "USD").buckets[0].share == 1
+    assert [entry.status for entry in workspace.expiry(day(FRIDAY), "USD").coverage] == ["Verified", "Verified"]
+    report, holdings, _ = workspace.pretrade(cutoff, "USD", "DEMO100", day("2026-02-27"), Decimal("10"), 1, None)
+    assert report.portfolio.status == report.expiry.status == "Verified"
+    assert share_exposure(holdings, report.shares).combined == 300
+    tail = workspace.overview(cutoff, "USD", split).performance.tail
+    assert tail.net_pnl == baseline.overview(cutoff, "USD", split).performance.tail.net_pnl
+    assert not tail.partial
+
+    reopened.confirm_account_closure(view, "OLD", None)
+    assert RiskWorkspace(history=reopened.view().history, ownership_path=reopened.user).expiry(cutoff, "USD").partial
+    assert database.read_bytes() == original

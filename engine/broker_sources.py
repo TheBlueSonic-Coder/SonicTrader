@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from engine.broker_activity import broker_day
 from engine.execution import event_day
-from engine.statement_coverage import assess_coverage
+from engine.statement_coverage import assess_coverage, verified_account_closures
 from repository.broker_import import import_flex_bytes, initialize_empty_broker
 from repository.sonictax_snapshot import (
     BROKER_DATABASE_PATH, SNAPSHOT_PATH, USER_DATABASE_PATH, ConnectedDatabaseBusy, History, SnapshotError,
@@ -19,7 +19,7 @@ from repository.sonictax_snapshot import (
 )
 from repository.transfer_ownership import AccountPair, Ownership, revoke_ownership, save_ownership
 from repository.strategy_decisions import CoveredCallDecision, StrategyDecision, save_strategy_decision
-from repository.user_store import SourceSettings, load_source_settings, protect_path, save_source_settings
+from repository.user_store import SourceSettings, load_source_settings, protect_path, save_account_closure, save_source_settings
 
 
 class SourceMode(StrEnum):
@@ -247,6 +247,24 @@ class BrokerSources:
                 revoke_ownership(decision, self.user)
             self.revision = uuid4().hex
             return self.revision
+
+    def confirm_account_closure(self, view: SourceView, account: str, closed: date | None) -> None:
+        with self._guard:
+            self._require_revision(view.revision)
+            history = self._current_connected_history() if self._mode is SourceMode.SONICTAX_DIRECT else view.history
+            self._require_revision(view.revision)
+            matching = {statement.account_id for statement in history[1] if statement.broker_account == account}
+            if len(matching) != 1:
+                raise SourceError('Choose an account from the active broker statements.')
+            if closed is not None:
+                if closed > date.today():
+                    raise SourceError('Enter a closure date on or before today.')
+                resolved = verified_account_closures(history, {account: closed})
+                if resolved.get(next(iter(matching))) != closed:
+                    raise SourceError('The closure date conflicts with the imported account dates or recorded activity.')
+            self._protect_destination(self.user, self.snapshot, self.broker)
+            save_account_closure(self.user, account, closed)
+            self.revision = uuid4().hex
 
     def change_strategy_decision(
         self, expected: str, decision_revision: str, key: str,
