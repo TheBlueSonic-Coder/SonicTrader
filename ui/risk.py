@@ -14,9 +14,10 @@ from ui.activity_controls import workspace_tabs
 from ui.broker_source import SOURCE_ERRORS, calculate, open_analytics
 from ui.risk_exposure import pretrade_form, show_expiry
 from ui.risk_history import show_assignment, show_behaviour, show_drawdown, show_severity, show_tail
+from ui.risk_overview import show_overview
 
 
-_AREAS = {"exposure": "Expiry exposure", "pretrade": "Pre-trade review", "research": "Research"}
+_AREAS = {"overview": "Overview", "exposure": "Expiry exposure", "pretrade": "Pre-trade review", "research": "Research"}
 _RESEARCH = {
     "tail": ("Options tail audit", show_tail),
     "drawdown": ("Drawdown episodes", show_drawdown),
@@ -50,6 +51,9 @@ async def risk_page() -> None:
     draft: dict[str, str] = {}
     revision = 0
 
+    def midpoint():
+        return earliest + (day - earliest) // 2
+
     def current(request):
         return request == revision and view.revision == sources.revision
 
@@ -64,7 +68,7 @@ async def risk_page() -> None:
     with ui.column().classes("st-dashboard"):
         with ui.element("h1"):
             ui.label("Risk")
-        tabs = workspace_tabs(_AREAS, "exposure").classes("st-risk-tabs")
+        tabs = workspace_tabs(_AREAS, "overview").classes("st-risk-tabs")
         with ui.row().classes("st-controls w-full"):
             native = ui.select(currencies or ["GBP", "USD", "EUR"], label="Currency",
                                value="USD" if not currencies or "USD" in currencies else currencies[0]).props("dense outlined").classes("w-32")
@@ -76,12 +80,23 @@ async def risk_page() -> None:
             cohort = ui.select(list(TAIL_SCOPES), value=TAIL_SCOPES[0], label="Option cohort").props("dense outlined")
             pattern = ui.select({key: item.label for key, item in PATTERNS.items()}, value="overlap",
                                 label="Comparison").props("dense outlined")
-            split = ui.input("Earlier / later boundary", value=(earliest + (day - earliest) // 2).isoformat()).props(
+            split = ui.input("Earlier / later boundary", value=midpoint().isoformat()).props(
                 "type=date stack-label dense outlined"
             )
+        research_controls.set_visibility(tabs.value == "research")
         result = ui.column().classes("w-full gap-3")
         feedback = ui.label().classes("st-muted").props('role="status" aria-live="polite"')
         feedback.set_visibility(False)
+
+    def open_research(selection: str, comparison: str = "overlap") -> None:
+        analysis.set_value(selection)
+        if selection in ("tail", "drawdown", "sizing"):
+            cohort.set_value(TAIL_SCOPES[0])
+        if selection == "behaviour":
+            pattern.set_value(comparison)
+            split.set_value(midpoint().isoformat())
+        tabs.set_value("research")
+        ui.run_javascript("window.scrollTo(0, 0)")
 
     async def refresh() -> None:
         nonlocal revision
@@ -106,7 +121,9 @@ async def risk_page() -> None:
         feedback.set_visibility(True)
         feedback.set_text("Reading verified broker evidence…")
         try:
-            if area == "exposure":
+            if area == "overview":
+                report = await risk_data("overview", day, native.value, midpoint())
+            elif area == "exposure":
                 report = await risk_data("expiry", day, native.value)
                 render = show_expiry
             else:
@@ -118,7 +135,9 @@ async def risk_page() -> None:
                         raise ValueError("Choose a valid earlier / later boundary.") from None
                     if not earliest <= boundary <= day:
                         raise ValueError(f"Choose a comparison boundary from {earliest:%d %b %Y} to {day:%d %b %Y}.")
-                report = await risk_data("research", day, native.value, selection, cohort.value, pattern.value, boundary)
+                scope = TAIL_SCOPES[0] if selection in ("assignments", "behaviour") else cohort.value
+                comparison = pattern.value if selection == "behaviour" else "overlap"
+                report = await risk_data("research", day, native.value, selection, scope, comparison, boundary)
                 render = _RESEARCH[selection][1]
         except SOURCE_ERRORS as exc:
             if current(request):
@@ -127,7 +146,10 @@ async def risk_page() -> None:
         if current(request):
             feedback.set_visibility(False)
             with result:
-                render(report, dark)
+                if area == "overview":
+                    show_overview(report, open_research)
+                else:
+                    render(report, dark)
 
     async def apply_date() -> None:
         nonlocal day
@@ -142,11 +164,17 @@ async def risk_page() -> None:
             return
         day = updated
         if not earliest.isoformat() <= (split.value or "") <= day.isoformat():
-            split.set_value((earliest + (day - earliest) // 2).isoformat())
+            split.set_value(midpoint().isoformat())
         await refresh()
 
+    def refresh_research():
+        if tabs.value == "research":
+            return refresh()
+
     apply.on_click(apply_date)
-    for element in (tabs, native, analysis, cohort, pattern, split):
+    for element in (tabs, native):
         element.on_value_change(refresh)
+    for element in (analysis, cohort, pattern, split):
+        element.on_value_change(refresh_research)
     ready = True
     ui.timer(0, refresh, once=True)

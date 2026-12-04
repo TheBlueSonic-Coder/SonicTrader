@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from engine.risk_tail import TailAudit
 
 
+ASSIGNMENT_INCOME_LIMIT = "Dividend and distribution payments are excluded because they are not allocated to individual assignments."
+
+
 def _day(value: date | None, empty: str = "Unavailable") -> str:
     return value.strftime("%d %b %Y") if value else empty
 
@@ -280,9 +283,10 @@ def show_assignment(report: AssignmentFollowThrough, dark: bool) -> None:
     currency = report.currency
     with ui.element("div").classes("st-grid st-kpis"):
         _stat("Completed stock lineages", str(report.completed), f"{report.ongoing} ongoing · {report.incomplete} incomplete")
-        _stat("Completed combined P&L", money(report.completed_totals.combined, currency),
+        _stat("Completed combined trading P&L", money(report.completed_totals.combined, currency),
               f"{report.positive_put_negative_combined} had positive put cash and a combined loss")
         _stat("Assigned put orders", str(report.assigned_orders), f"{report.unlinked_orders} without an established stock link")
+    _note(ASSIGNMENT_INCOME_LIMIT)
     if not report.lineages:
         _note("No verified assignment-linked stock lineages in this currency in this selection.")
         return

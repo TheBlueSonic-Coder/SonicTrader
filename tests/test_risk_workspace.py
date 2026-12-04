@@ -35,6 +35,15 @@ def test_all_risk_views_share_dated_inputs_without_changing_existing_evidence(da
     assert later.without_outcome == 1
     assert workspace.expiry(day, "USD").total == 6000
 
+    overview = workspace.overview(day, "USD", boundary)
+    assert overview.performance is drawdown
+    assert overview.performance.tail == workspace.research(day, "USD", "tail", *common)
+    assert overview.assignments == workspace.research(day, "USD", "assignments", *common)
+    assert overview.credit == (earlier, later)
+    assert overview.overlap == workspace.research(day, "USD", "behaviour", "Written puts", "overlap", boundary).windows()
+    assert overview.split == boundary
+    assert workspace.overview(day, "EUR", boundary).performance.tail.completed == 0
+
     review, holdings, identity = workspace.pretrade(
         day, "USD", "DEMO", date(2026, 2, 20), Decimal("35"), 2, Decimal("1.25"),
     )
@@ -47,3 +56,6 @@ def test_all_risk_views_share_dated_inputs_without_changing_existing_evidence(da
     earlier_day = date(2026, 1, 6)
     assert workspace.expiry(earlier_day, "USD").total == 0
     assert workspace.expiry(day, "USD").total == 6000
+    earlier_overview = workspace.overview(earlier_day, "USD", earlier_day)
+    assert earlier_overview.performance.tail.as_of == earlier_day
+    assert earlier_overview.performance.tail.open_count == 0 < overview.performance.tail.open_count

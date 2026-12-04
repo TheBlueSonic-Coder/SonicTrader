@@ -1,20 +1,30 @@
 """Source-scoped orchestration for the production Risk workspace."""
 
+from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache, partial
 
 from engine.insight_metrics import Filters
 from engine.insights import load_insights
 from engine.options_pnl import load_options_pnl
-from engine.risk_assignment import assignment_followthrough
-from engine.risk_behaviour import behaviour_report
+from engine.risk_assignment import AssignmentFollowThrough, assignment_followthrough
+from engine.risk_behaviour import BehaviourWindow, behaviour_report
 from engine.risk_expiry import expiry_crowding
 from engine.risk_holdings import load_pretrade_holdings, pretrade_holdings
-from engine.risk_performance import risk_intelligence
+from engine.risk_performance import RiskIntelligence, risk_intelligence
 from engine.risk_pretrade import PutProposal, review_pretrade
 from engine.risk_pretrade_context import resolve_underlying
 from engine.risk_tail import summarize_tail
 from engine.statement_coverage import DateRange
+
+
+@dataclass(frozen=True)
+class RiskOverview:
+    performance: RiskIntelligence
+    assignments: AssignmentFollowThrough
+    overlap: tuple[BehaviourWindow, ...]
+    credit: tuple[BehaviourWindow, ...]
+    split: date
 
 
 class RiskWorkspace:
@@ -30,6 +40,7 @@ class RiskWorkspace:
         self._performance = lru_cache(maxsize=6)(self._risk_performance)
         self.expiry = lru_cache(maxsize=8)(self._expiry)
         self.research = lru_cache(maxsize=12)(self._research)
+        self.overview = lru_cache(maxsize=4)(self._overview)
 
     def _expiry(self, day: date, currency: str):
         return expiry_crowding(self._options(as_of=day), as_of=day, currency=currency, statements=self.history[1])
@@ -48,6 +59,16 @@ class RiskWorkspace:
         if selected == "behaviour":
             return behaviour_report(model, currency=currency, pattern=pattern, split=split)
         raise ValueError("Choose a Risk research view.")
+
+    def _overview(self, day: date, currency: str, split: date) -> RiskOverview:
+        scope = "Written puts"
+        return RiskOverview(
+            self._performance(day, currency, scope),
+            self.research(day, currency, "assignments", scope, "overlap", day),
+            self.research(day, currency, "behaviour", scope, "overlap", split).windows(),
+            self.research(day, currency, "behaviour", scope, "credit", split).windows(),
+            split,
+        )
 
     def pretrade(self, day, currency, entered, expiry, strike, contracts, premium):
         identity = resolve_underlying(self.history, day, entered)

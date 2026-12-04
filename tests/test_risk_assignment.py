@@ -1,10 +1,12 @@
 from dataclasses import replace
 from decimal import Decimal
 
-from engine.risk_assignment import AssignmentCash, assignment_followthrough
+from engine.income import Category, DateRange, load_income
 from engine.insight_metrics import Filters
+from engine.risk_assignment import AssignmentCash, assignment_followthrough
 from repository.strategy_decisions import save_strategy_decision
 from test_equity_movements import _stock_action
+from test_income import cash
 from test_insights import load, put
 from test_options_pnl import option
 from test_realised_pnl import FRIDAY, MONDAY, NEXT_FRIDAY, NEXT_MONDAY, THURSDAY, database, day, statement, trade
@@ -15,7 +17,9 @@ def assigned_stock(identifier, day_text, shares, *, action):
 
 
 def test_mixed_order_uses_only_assigned_put_cash_and_raw_stock_pnl(database, tmp_path):
-    statement(database, trades=[
+    # The separate income posting would reverse the combined loss if included.
+    dividend = cash("dividend", "Dividends", "450", "2026-01-10", conid="100", symbol="DEMO100")
+    statement(database, cash=[dividend], trades=[
         put("open", MONDAY, "-2", "1", ibOrderID="101"),
         put("close", THURSDAY, "1", "0.5", event="Close"),
         put("assigned", FRIDAY, "1", "0", event="Assignment", positionActionID="a"),
@@ -23,6 +27,8 @@ def test_mixed_order_uses_only_assigned_put_cash_and_raw_stock_pnl(database, tmp
         trade("dispose", NEXT_MONDAY, "-100", "5"),
     ])
     model = load(database, tmp_path, day(NEXT_FRIDAY))
+    income = load_income(database, as_of=day(NEXT_FRIDAY)).report(None, "USD", DateRange())
+    assert income.instruments["100"].totals.get(Category.DIVIDEND) == Decimal(450)
     cohort = assignment_followthrough(model, currency="USD")
     assert cohort.assigned_orders == cohort.completed_orders == cohort.completed == 1
     assert cohort.positive_put_negative_combined == 1 and not cohort.partial

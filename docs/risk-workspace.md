@@ -4,11 +4,14 @@ Risk is part of SonicTrade's normal application and broker-source lifecycle. It 
 
 | Area | Contents | Evidence |
 | --- | --- | --- |
+| Overview | Plain-English observations on losses, drawdowns, opening size, assignment and trading behaviour, with links to the detailed research | The existing written-put research for the active source, currency and statement cutoff |
 | Expiry exposure | Open written-put gross strike cash by expiry, with underlying drilldown and coverage | Replayed Activity Flex evidence at the selected statement cutoff |
 | Pre-trade review | A manual standard short-put scenario, its same-underlying and portfolio effect, expiry shares, and existing share and assignment provenance | A dated statement comparison, with a separately labelled optional observation from an already-connected read-only IBKR session |
 | Research | Options tail audit, drawdown episodes, size and severity, assignment follow-through, and trading behaviour | Completed or qualified dated orders and assignment lineages. Withheld outcomes and partial coverage stay visible |
 
 Risk uses the shared page header, theme, source switching, panels and tables. The common currency and statement cutoff apply throughout the workspace. Relevant research views expose the option cohort and behavioural comparison controls. The behaviour boundary is editable and initially uses the midpoint of the verified source date range, independent of outcomes.
+
+Overview is the default Risk view. It uses the written-put cohort and the midpoint between the earliest statement start and selected cutoff for both behaviour comparisons. Each detail button opens its supporting research with the corresponding cohort or comparison and dates. The detailed views retain their own controls for further investigation. Sparse or incomplete evidence appears with the relevant sample limits.
 
 ## Evidence boundaries
 
@@ -21,6 +24,8 @@ The live observation uses the application’s existing IBKR session after both i
 The existing position payload does not reliably identify each option's exact underlying and standard equity deliverable. Cash tags and position messages also update independently. The production candidate therefore withholds current gross option obligations and uncommitted cash and does not combine a current cash field with dated obligations. Future work would require scoped contract and deliverable validation and synchronized current position and settled-cash evidence, with account and currency alignment. Broker AvailableFunds and ExcessLiquidity retain their own meaning. [IBKR positions](https://www.interactivebrokers.com/docs/tws-api/doc/accounts/positions) · [IBKR account summary](https://www.interactivebrokers.com/docs/tws-api/doc/accounts/summary)
 
 Research calculations never use live observations. They preserve their final-close and entry evidence definitions, use dated outcome and coverage restrictions, and make availability visible. No Risk page creates an investor rule, changes a strategy decision or interprets a historical association as a recommendation.
+
+Assignment follow-through combines allocated put cash, realised stock results and verified call results. Ordinary dividend and distribution cash postings appear in Income and are excluded from assignment follow-through because they have no verified allocation to individual assignment lineages. The combined figure represents trading P&L, and shares still held have no completed stock outcome.
 
 ## Integration boundary
 
