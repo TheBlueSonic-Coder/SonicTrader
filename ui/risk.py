@@ -12,7 +12,8 @@ from engine.risk_tail import TAIL_SCOPES
 from engine.risk_workspace import RiskWorkspace
 from ui.activity_controls import workspace_tabs
 from ui.broker_source import SOURCE_ERRORS, calculate, open_analytics
-from ui.risk_exposure import pretrade_form, show_expiry
+from ui.market_handoff import take_risk_selection
+from ui.risk_exposure import PretradeDraft, pretrade_form, show_expiry
 from ui.risk_history import show_assignment, show_behaviour, show_drawdown, show_severity, show_tail
 from ui.risk_overview import show_overview
 
@@ -48,7 +49,12 @@ async def risk_page() -> None:
     currencies = sorted({value for transaction in view.history[0] for version in transaction.versions
                          if isinstance((value := version.attributes.get("currency")), str)
                          and re.fullmatch(r"[A-Z]{3}", value)})
-    draft: dict[str, str] = {}
+    draft = PretradeDraft(selection=take_risk_selection())
+    native_currencies = set(currencies or ["GBP", "USD", "EUR"])
+    if draft.selection:
+        native_currencies.add(draft.selection.option.contract.currency)
+    default_currency = (draft.selection.option.contract.currency if draft.selection
+                        else "USD" if "USD" in native_currencies else currencies[0])
     revision = 0
 
     def midpoint():
@@ -70,8 +76,8 @@ async def risk_page() -> None:
             ui.label("Risk")
         tabs = workspace_tabs(_AREAS, "overview").classes("st-risk-tabs")
         with ui.row().classes("st-controls w-full"):
-            native = ui.select(currencies or ["GBP", "USD", "EUR"], label="Currency",
-                               value="USD" if not currencies or "USD" in currencies else currencies[0]).props("dense outlined").classes("w-32")
+            native = ui.select(sorted(native_currencies), label="Currency", value=default_currency
+                               ).props("dense outlined").classes("w-32")
             cutoff = ui.input("Statement cutoff", value=day.isoformat()).props("type=date stack-label dense outlined")
             apply = ui.button("Apply cutoff").props("outline no-caps")
         with ui.row().classes("st-controls w-full") as research_controls:
@@ -87,6 +93,13 @@ async def risk_page() -> None:
         result = ui.column().classes("w-full gap-3")
         feedback = ui.label().classes("st-muted").props('role="status" aria-live="polite"')
         feedback.set_visibility(False)
+
+    def select_market_currency(currency: str) -> bool:
+        if native.value == currency:
+            return False
+        native_currencies.add(currency)
+        native.set_options(sorted(native_currencies), value=currency)
+        return True
 
     def open_research(selection: str, comparison: str = "overlap") -> None:
         analysis.set_value(selection)
@@ -116,7 +129,8 @@ async def risk_page() -> None:
                 async def evaluate(*args):
                     return await risk_data("pretrade", *args)
 
-                pretrade_form(day, native.value, dark, draft, evaluate, lambda: current(request))
+                pretrade_form(day, native.value, dark, draft, evaluate, lambda: current(request),
+                              select_market_currency)
             return
         feedback.set_visibility(True)
         feedback.set_text("Reading verified broker evidence…")

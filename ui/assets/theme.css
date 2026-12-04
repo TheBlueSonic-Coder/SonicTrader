@@ -297,3 +297,70 @@ body.body--dark .border-red-200 { border-color: #674151; }
     .st-risk-metric { padding: 9px 11px; }
     .st-risk-research { grid-template-columns: minmax(0, 1fr); }
 }
+
+.st-market-dialog.q-card {
+    width: min(65rem, calc(100vw - 2rem));
+    max-width: min(65rem, calc(100vw - 2rem));
+    max-height: 88dvh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    gap: 12px;
+}
+.st-market-dialog :focus-visible { outline: 2px solid var(--st-blue); outline-offset: 2px; }
+.st-market-title { margin: 0; font-size: 1.32rem; line-height: 1.25; font-weight: 730; }
+.st-market-select { flex: 1 1 15rem; min-width: 0; }
+.st-market-id { flex: 1 1 12rem; max-width: 18rem; }
+.st-market-feed { flex: 0 1 12.5rem; }
+.st-contract-search, .st-contract-terms { gap: 8px; }
+.st-contract-search .q-btn { min-height: 44px; }
+.st-contract-symbol { flex: 0 1 20rem; min-width: 10rem; }
+.st-contract-fixed { flex: 1 1 auto; align-self: center; }
+.st-contract-expiry { flex: 1.3 1 10rem; min-width: 0; }
+.st-contract-right { flex: 1 1 8rem; min-width: 0; }
+.st-contract-strike { flex: 1.3 1 10rem; min-width: 0; }
+.st-contract-picker .q-field__control, .st-contract-picker .q-field__marginal { min-height: 44px; }
+.st-contract-advanced .q-expansion-item__content { padding: 0 12px 8px; }
+.st-market-dialog .st-controls .q-btn, .st-market-close.q-btn { min-height: 44px; }
+.st-market-close.q-btn { min-width: 44px; color: var(--st-blue) !important; }
+.st-market-dialog .st-market-primary.q-btn {
+    color: var(--st-bg) !important;
+    background: var(--st-blue) !important;
+}
+.st-market-dialog .st-market-secondary.q-btn { color: var(--st-blue) !important; }
+.st-market-duo, .st-market-single { display: grid; width: 100%; gap: 10px; min-width: 0; }
+.st-market-duo { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+.st-market-marks { display: flex; flex-wrap: wrap; width: 100%; gap: 10px; }
+.st-market-mark {
+    align-self: stretch;
+    padding: 6px 0 0;
+    min-width: 0;
+    border-top: 1px solid var(--st-border);
+}
+.st-market-marks > .st-market-mark { flex: 1 1 9rem; }
+.st-market-position-marks {
+    display: grid;
+    width: 100%;
+    gap: 10px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.st-market-position-marks > :only-child { grid-column: 1 / -1; }
+.st-market-number { font-size: 1.06rem; font-weight: 700; overflow-wrap: anywhere; }
+.st-market-evidence { border: 1px solid var(--st-border); border-radius: 8px; }
+.st-market-evidence .q-item__label { overflow-wrap: anywhere; }
+
+@media (max-width: 620px) {
+    .st-market-duo { grid-template-columns: minmax(0, 1fr); }
+    .st-market-dialog .st-panel.q-card { gap: 6px; }
+    .st-market-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .st-market-actions .q-btn { min-width: 0; padding-inline: 8px; }
+    .st-market-actions .st-link { grid-column: 1 / -1; justify-self: start; }
+    .st-market-actions .st-market-feed { grid-column: 1 / -1; }
+    .st-market-select, .st-market-id, .st-market-feed { flex: 1 1 100%; max-width: 100%; }
+    .st-contract-symbol { flex: 1 1 8rem; min-width: 0; }
+    .st-contract-terms { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+    .st-contract-strike { grid-column: 1 / -1; }
+}
+@media (max-width: 420px) {
+    .st-market-actions .q-btn .q-icon { display: none; }
+    .st-contract-search .q-btn .q-icon { display: none; }
+}

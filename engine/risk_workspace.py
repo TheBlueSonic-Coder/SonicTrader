@@ -6,6 +6,7 @@ from functools import lru_cache, partial
 
 from engine.insight_metrics import Filters
 from engine.insights import load_insights
+from engine.live_market import MarketSelection
 from engine.options_pnl import load_options_pnl
 from engine.risk_assignment import AssignmentFollowThrough, assignment_followthrough
 from engine.risk_behaviour import BehaviourWindow, behaviour_report
@@ -13,7 +14,7 @@ from engine.risk_expiry import expiry_crowding
 from engine.risk_holdings import load_pretrade_holdings, pretrade_holdings
 from engine.risk_performance import RiskIntelligence, risk_intelligence
 from engine.risk_pretrade import PutProposal, review_pretrade
-from engine.risk_pretrade_context import resolve_underlying
+from engine.risk_pretrade_context import UnderlyingIdentity, resolve_underlying
 from engine.risk_tail import summarize_tail
 from engine.statement_coverage import DateRange, verified_account_closures, with_account_closures
 from repository.user_store import load_account_closures
@@ -79,8 +80,17 @@ class RiskWorkspace:
             split,
         )
 
-    def pretrade(self, day, currency, entered, expiry, strike, contracts, premium):
-        identity = resolve_underlying(self.history, day, entered)
+    def pretrade(self, day, currency, entered, expiry, strike, contracts, premium,
+                 market: MarketSelection | None = None):
+        if market is None:
+            identity = resolve_underlying(self.history, day, entered)
+        else:
+            option, stock = market.option.contract, market.underlying.contract
+            if (option.right != "P" or not market.standard or market.expiry != expiry
+                    or market.strike != strike or option.currency != currency or str(stock.con_id) != entered):
+                raise ValueError("The proposal must match the selected standard put.")
+            # Contract identity can come from qualification. All financial evidence still comes from Flex.
+            identity = UnderlyingIdentity(str(stock.con_id), f"{stock.symbol} · IBKR {stock.con_id}")
         proposal = PutProposal(currency, expiry, strike, contracts, identity.conid, premium)
         review = review_pretrade(self.expiry(day, currency), proposal)
         holdings = None if identity.conid is None else pretrade_holdings(

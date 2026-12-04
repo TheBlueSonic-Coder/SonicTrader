@@ -2,16 +2,37 @@
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
+from datetime import date
+from time import monotonic
 
-from repository.ibkr_api import AccountBook, BALANCE_LABELS, FEED_MODES, LEDGER_LABELS, IBKRAdapter, Instrument, Quote, utcnow
+from repository.ibkr_api import (
+    AccountBook, BALANCE_LABELS, FEED_MODES, LEDGER_LABELS, IBKRAdapter, Instrument, Quote, UnderlyingChoice, utcnow,
+)
 from repository.user_store import BrokerEndpoint, load_broker_endpoint, save_broker_endpoint
+
+MARKET_ENTITLEMENT_ERRORS = {354, 10089, 10090, 10167, 10168, 10186}
+CONTRACT_DISCOVERY_SECONDS = 20
+
+
+def _valid_contract_id(con_id):
+    return type(con_id) is int and 0 < con_id <= 2147483647
+
+
+@dataclass(frozen=True)
+class MarketBatch:
+    quotes: tuple[Quote, ...] = ()
+    message: str = ''
+    generation: int = 0
+    status: str = 'Received'
 
 
 class BrokerConnection:
-    def __init__(self, factory=IBKRAdapter, *, retry_delays=(2, 5, 15), quote_seconds=15):
+    def __init__(self, factory=IBKRAdapter, *, retry_delays=(2, 5, 15), quote_seconds=15, batch_seconds=5):
         self.factory = factory
         self.retry_delays = retry_delays
         self.quote_seconds = quote_seconds
+        self.batch_seconds = batch_seconds
         self.endpoint = BrokerEndpoint()
         self.state = 'Disconnected'
         self.detail = ''
@@ -25,6 +46,10 @@ class BrokerConnection:
         self._adapter = None
         self._attempt = self._recovery = self._sync = self._test = None
         self._generation = 0
+        self.market_generation = 0
+        self._batch = None
+        self._discovery = None
+        self._batch_quotes = ()
         self._upstream = True
         self._farms_down = set()
         self._pair = None
@@ -49,8 +74,14 @@ class BrokerConnection:
         setattr(self, name, None)
 
     def _invalidate_market(self):
-        for quote in self.quotes:
-            quote.generation += 1
+        self.market_generation += 1
+        if self._adapter is not None:
+            self._adapter.invalidate_contract_discovery()
+        for quote in (*self.quotes, *self._batch_quotes):
+            quote.invalidate()
+        for task in (self._batch, self._discovery):
+            if task is not None and not task.done():
+                task.cancel()
 
     def _release(self):
         self._generation += 1
@@ -72,7 +103,8 @@ class BrokerConnection:
         self.state, self.detail = 'Disconnected', ''
 
     async def shutdown(self):
-        tasks = [task for task in (self._test, self._sync, self._attempt, self._recovery) if task]
+        tasks = [task for task in (self._test, self._batch, self._discovery, self._sync, self._attempt, self._recovery)
+                 if task]
         self.disconnect()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -219,12 +251,147 @@ class BrokerConnection:
 
     @property
     def can_test(self):
-        return self.state == 'Connected' and self._upstream and not (self._test and not self._test.done())
+        return (self.state == 'Connected' and self._upstream and not self._farms_down
+                and self._batch is None and self._discovery is None and not (self._test and not self._test.done()))
+
+    async def search_underlyings(self, symbol: str) -> tuple[UnderlyingChoice, ...]:
+        symbol = symbol.strip() if isinstance(symbol, str) else ''
+        if not (1 <= len(symbol) <= 48 and symbol.isprintable() and any(c.isalnum() for c in symbol)):
+            raise ValueError('Enter a ticker or company name to find an underlying.')
+        return await self._discover('search_underlyings', symbol)
+
+    async def option_expirations(self, underlying_id: int) -> tuple[date, ...]:
+        if not _valid_contract_id(underlying_id):
+            raise ValueError('Select an underlying before loading expirations.')
+        return await self._discover('option_expirations', underlying_id)
+
+    async def option_strikes(self, underlying_id: int, expiry: date, right: str) -> tuple[Instrument, ...]:
+        if not _valid_contract_id(underlying_id) or type(expiry) is not date or expiry < date.today():
+            raise ValueError('Choose an underlying and an unexpired expiration date.')
+        if right not in ('P', 'C'):
+            raise ValueError('Select Put or Call before loading strikes.')
+        return await self._discover('option_strikes', underlying_id, expiry, right)
+
+    async def _discover(self, method, *args):
+        if self.state != 'Connected':
+            raise ValueError('Connect to IBKR in Settings to look up contracts.')
+        if not self._upstream or self._farms_down:
+            raise ValueError('The IBKR connection is unavailable. Try again when it reconnects.')
+        if not self.can_test:
+            raise ValueError('Another IBKR request is running. Try again when it finishes.')
+        generation = self.market_generation
+        task = self._discovery = asyncio.create_task(getattr(self._adapter, method)(*args))
+        try:
+            async with asyncio.timeout(CONTRACT_DISCOVERY_SECONDS):
+                result = await task
+            if generation != self.market_generation:
+                raise ValueError('The IBKR connection changed during this lookup. Try again.')
+            return result
+        except asyncio.CancelledError:
+            if generation != self.market_generation:
+                raise ValueError('The IBKR connection changed during this lookup. Try again.') from None
+            raise
+        except TimeoutError:
+            raise ValueError('IBKR did not finish the contract lookup in time. Try again.') from None
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError('IBKR could not complete the contract lookup. Try again.') from None
+        finally:
+            if self._discovery is task:
+                self._discovery = None
+
+    async def market_batch(self, option_id: int, mode=3, *, compare=False) -> MarketBatch:
+        """Collect one bounded quote batch on the read-only session."""
+        if not _valid_contract_id(option_id) or mode not in FEED_MODES:
+            raise ValueError('Enter a positive option conId and select a market-data mode.')
+        generation = self.market_generation
+        if self.state != 'Connected':
+            return MarketBatch(message='Connect to IBKR in Settings to request market data.',
+                               generation=generation, status='Disconnected')
+        if not self._upstream or self._farms_down:
+            return MarketBatch(message='The IBKR market-data connection is unavailable. Try again when it reconnects.',
+                               generation=generation, status='Unavailable')
+        if not self.can_test:
+            return MarketBatch(message='Another IBKR request is running. Try again when it finishes.',
+                               generation=generation, status='Busy')
+        self._batch_quotes = ()
+        task = self._batch = asyncio.create_task(self._collect_market_batch(option_id, mode, compare))
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if generation == self.market_generation:
+                raise
+            return MarketBatch(self._batch_quotes, 'The IBKR market-data connection changed during this request.',
+                               generation, 'Interrupted')
+        finally:
+            if self._batch is task:
+                self._batch = None
+
+    async def _collect_market_batch(self, option_id, mode, compare):
+        adapter, connection = self._adapter, self._generation
+        generation = self.market_generation
+        quotes = ()
+        try:
+            if compare:
+                contracts, qualification = await adapter.resolve_comparison(option_id)
+            else:
+                async with asyncio.timeout(12):
+                    contracts, qualification = await adapter.resolve(option_id), ''
+            quotes = self._batch_quotes = tuple(self._market_quotes(contracts))
+            adapter.subscribe(contracts, quotes, mode)
+            await asyncio.sleep(self.batch_seconds)
+            return self._market_batch_result(quotes, qualification, generation)
+        except TimeoutError:
+            return MarketBatch(quotes, 'IBKR did not finish the contract lookup in time.', generation, 'Timed out')
+        except ValueError as exc:
+            return MarketBatch(quotes, str(exc), generation, 'Unavailable')
+        except Exception:
+            return MarketBatch(quotes, 'IBKR could not complete the market-data request.', generation, 'Unavailable')
+        finally:
+            if connection == self._generation:
+                adapter.cancel_quotes()
+
+    @staticmethod
+    def _market_quotes(contracts):
+        underlying_id = contracts[0].conId
+        return [Quote(Instrument.read(contract, underlying_id=underlying_id if contract.secType == 'OPT' else None))
+                for contract in contracts]
+
+    @staticmethod
+    def _market_batch_result(quotes, qualification, generation):
+        now = monotonic()
+        pairs = [(quote.current_value('Bid', '', now), quote.current_value('Ask', '', now)) for quote in quotes]
+        complete = sum(bid is not None and ask is not None and bid.value <= ask.value for bid, ask in pairs)
+        observed = any(bid is not None or ask is not None for bid, ask in pairs)
+        errors = {quote.error_code for quote in quotes if quote.error_code is not None}
+        if errors & MARKET_ENTITLEMENT_ERRORS:
+            message = 'IBKR reported limited or unavailable market-data permissions.'
+            status = 'Partial' if observed else 'Entitlement unavailable'
+        elif 10197 in errors:
+            message = 'IBKR reported a competing market-data session.'
+            status = 'Partial' if observed else 'Unavailable'
+        elif errors:
+            message = 'IBKR could not supply all requested quote data.'
+            status = 'Partial' if observed else 'Unavailable'
+        elif complete == len(quotes) and not qualification:
+            message = 'Received bid and ask for every requested instrument.'
+            status = 'Received'
+        elif observed:
+            message = f'Received two-sided prices for {complete} of {len(quotes)} requested instruments.'
+            status = 'Partial'
+        elif any(q.current_value('Delta', 'Model', now) is not None or q.feed_mode is not None for q in quotes):
+            message = 'IBKR returned market-data information without a usable bid or ask.'
+            status = 'Unavailable'
+        else:
+            message = 'IBKR returned no usable bid or ask during the quote window.'
+            status = 'Timed out'
+        return MarketBatch(quotes, ' '.join(filter(None, (qualification, message))), generation, status)
 
     async def test_market(self, option_id, mode=3, on_resolved=None):
         if not self.can_test:
             return
-        if type(option_id) is not int or not 0 < option_id <= 2147483647 or mode not in FEED_MODES:
+        if not _valid_contract_id(option_id) or mode not in FEED_MODES:
             raise ValueError('Enter a positive option conId and select a market-data mode.')
         self._test = asyncio.create_task(self._market(option_id, mode, on_resolved))
         with suppress(asyncio.CancelledError):
@@ -236,10 +403,10 @@ class BrokerConnection:
         try:
             async with asyncio.timeout(12):
                 pair = await adapter.resolve(option_id)
-            if not self._upstream or generation != self._generation:
+            if not self._upstream or self._farms_down or generation != self._generation:
                 self.test_status = 'Test interrupted'
                 return
-            self.quotes = [Quote(Instrument.read(contract)) for contract in pair]
+            self.quotes = self._market_quotes(pair)
             self._pair, self.test_status = pair, 'Receiving market data'
             if on_resolved:
                 on_resolved()

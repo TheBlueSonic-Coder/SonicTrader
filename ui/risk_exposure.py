@@ -1,16 +1,21 @@
-"""Dated portfolio exposure and the manual short-put review."""
+"""Dated portfolio exposure and market context for pre-trade review."""
 
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 import re
+from time import monotonic
 
 from nicegui import ui
 
 from engine.ibkr_connection import broker_connection
+from engine.live_market import MarketSelection, candidate_summary, market_clock, market_premium, option_break_even
 from engine.risk_holdings import share_exposure
 from engine.risk_observer import observe_risk
+from repository.ibkr_api import FEED_MODES, Instrument
 from ui.activity_controls import chart_options, money, panel, quantity_amount
 from ui.broker_source import SOURCE_ERRORS
+from ui.live_market import market_quote_card, quote_details, show_market
 
 
 def _day(value):
@@ -110,8 +115,8 @@ def _observer_panel(currency):
     account = None
     last_result = None
     dropdown_accounts = ()
-    with panel("Connected IBKR session").classes("w-full"):
-        ui.label("These figures belong to the connected session, which may be a paper account. "
+    with panel("Connected IBKR portfolio evidence").classes("w-full"):
+        ui.label("This observation is separate from IBKR market quotes and the dated Flex comparison. "
                  "Risk uses imported statements for portfolio calculations.").classes("st-muted text-sm")
         dropdown = ui.select({}, label="Connected broker account", clearable=True).props("dense outlined")
         dropdown.set_visibility(False)
@@ -131,6 +136,10 @@ def _observer_panel(currency):
             summary.clear()
             with summary:
                 ui.label(result.status).props('role="status"')
+                if result.status == "Paper session":
+                    ui.label("The paper session supplies market quotes. Portfolio calculations use imported Flex evidence."
+                             ).classes("st-muted text-sm")
+                    return
                 if result.status != "Synchronized":
                     ui.link("Broker connection settings", "/settings").classes("st-link")
                     return
@@ -227,7 +236,7 @@ def _show_share_exposure(review, holdings, identity) -> None:
                              f"{quantity_amount(stock.assigned_shares)} from put assignments").classes("st-muted text-sm")
 
 
-def _comparison(review, holdings, identity, dark):
+def _comparison(review, holdings, identity, dark, premium_note, break_even):
     currency = review.currency
     with ui.element("div").classes("st-grid st-kpis"):
         for caption, data in (("Same underlying", review.underlying), ("Portfolio short puts", review.portfolio),
@@ -256,91 +265,315 @@ def _comparison(review, holdings, identity, dark):
             _metric("Additional gross strike cash", _cash(review.strike_cash, currency))
             _metric("Expected gross premium", _cash(review.expected_gross_premium, currency))
             _metric("Expected credit / strike", _share(review.expected_credit_rate))
+            _metric("Short-put break-even per share", _cash(break_even, currency))
             _metric("Proposed expiry share", f"{_share(review.expiry.share_before)} → {_share(review.expiry.share_after)}")
             if identity.reason:
                 ui.label(identity.reason).classes("st-attention")
-            ui.label("Premium is a manual assumption before costs. Proposed terms use a standard 100-share deliverable.").classes("st-muted text-sm")
+            ui.label(premium_note).classes("st-muted text-sm")
+            ui.label("Break-even is at expiry, before costs. Proposed terms use a standard 100-share deliverable."
+                     ).classes("st-muted text-sm")
     _coverage(review.coverage, review.excluded_count, review.unknown_count)
     ui.label("The dated portfolio has no aligned settled-cash evidence for an uncommitted capital calculation.").classes("st-muted text-sm")
 
 
-def pretrade_form(day, currency, dark, draft, evaluate, still_current):
+@dataclass
+class PretradeDraft:
+    values: dict[str, str] = field(default_factory=dict)
+    selection: MarketSelection | None = None
+    premium_basis: str = "Manual"
+    prices: dict[tuple[str, Instrument | None], dict[str, str]] = field(default_factory=dict)
+
+    def field_values(self, key: str, currency: str) -> dict[str, str]:
+        if key not in ("strike", "premium"):
+            return self.values
+        option = self.selection.option.contract if key == "premium" and self.selection else None
+        if option is not None:
+            currency = option.currency
+        return self.prices.setdefault((currency, option), {})
+
+
+def _decimal_input(field, label, *, optional=False):
+    value = (field.value or "").strip()
+    if optional and not value:
+        return None
+    if not re.fullmatch(r"(?:\d+(?:\.\d+)?|\.\d+)", value) or len(value) > 40:
+        raise ValueError(f"Enter a nonnegative decimal for {label}.")
+    return Decimal(value)
+
+
+def _quote_premium_note(tick, side, mode):
+    return (f"IBKR {side.lower()} · {FEED_MODES.get(mode, 'Unknown feed')} · "
+            f"received {tick.received:%d %b %Y %H:%M:%S %Z}. Assumed premium before costs.")
+
+
+def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_currency):
     revision = 0
-    with panel("Review a proposed short put").classes("w-full"):
+    quote_used = None
+    rendered_state = None
+    updating_premium = False
+
+    with panel("Review a proposed option").classes("w-full"):
         ui.label(f"Statement cutoff {_day(day)} · portfolio accounts · {currency}").classes("st-muted")
-        if day < date.today():
-            ui.label("The comparison uses imported statements at the selected date.").classes("st-muted text-sm")
+        ui.label("The historical comparison uses imported Flex statements at this cutoff.").classes("st-muted text-sm")
         with ui.row().classes("st-controls w-full"):
-            fields = {}
-            for key, label, props in (
-                ("underlying", "Underlying symbol or IBKR ID", ""),
-                ("strike", "Strike per share", "inputmode=decimal"),
-                ("expiry", "Proposed expiration", "type=date stack-label"),
-                ("quantity", "Contracts", "inputmode=numeric"),
-                ("premium", "Expected premium per share", "inputmode=decimal"),
-            ):
-                fields[key] = ui.input(label, value=draft.get(key, "")).props(f"dense outlined {props}").classes("w-56 max-w-full")
+            pick = ui.button("Choose market contract").props("outline no-caps")
+            refresh = ui.button("Refresh quote").props("outline no-caps")
+            clear = ui.button("Reset to manual").props("flat no-caps")
+            market_status = ui.label().classes("st-muted").props('role="status" aria-live="polite"')
+
+        fields = {}
+
+        def input_field(key, label, props=""):
+            values = draft.field_values(key, currency)
+            fields[key] = ui.input(label, value=values.get(key, "")).props(f"dense outlined {props}").classes(
+                "w-56 max-w-full"
+            )
+
+        with ui.row().classes("st-controls w-full") as manual_contract:
+            input_field("underlying", "Underlying symbol or IBKR ID")
+            input_field("strike", "Strike per share", "inputmode=decimal")
+            input_field("expiry", "Proposed expiration", "type=date stack-label")
+        manual_note = ui.label("Manual contract entry supports standard short puts.").classes("st-muted text-sm")
+        with ui.row().classes("st-controls w-full"):
+            input_field("quantity", "Contracts", "inputmode=numeric")
+            premium_basis = ui.select({"Manual": "Manual premium"}, value="Manual", label="Premium basis").props(
+                "dense outlined"
+            ).classes("w-56 max-w-full")
+            input_field("premium", "Expected premium per share", "inputmode=decimal")
+        premium_status = ui.label().classes("st-muted text-sm")
         button = ui.button("Review proposal").props("no-caps")
         feedback = ui.label().props('role="status" aria-live="polite"').classes("st-muted")
         feedback.set_visibility(False)
+
+    market = ui.column().classes("w-full gap-3")
     output = ui.column().classes("w-full gap-3")
     set_observer_identity = _observer_panel(currency)
 
-    def edited(key, value):
-        nonlocal revision
-        text = value or ""
-        if draft.get(key, "") == text:
-            return
-        draft[key] = text
+    def invalidate_result():
+        nonlocal revision, quote_used
         revision += 1
+        quote_used = None
         output.clear()
         feedback.set_visibility(False)
         set_observer_identity(None)
 
-    for key, field in fields.items():
-        field.on_value_change(lambda event, key=key: edited(key, event.value))
+    def current_quote(side, now):
+        selected = draft.selection
+        if selected is None or selected.option.contract.currency != currency or side == "Manual":
+            return None
+        return market_premium(selected, side, now=now, generation=broker_connection.market_generation)
+
+    def refresh_view():
+        nonlocal rendered_state, updating_premium
+        if not still_current():
+            return
+        selected = draft.selection
+        now = monotonic()
+        effective = market_clock(selected, now, broker_connection.market_generation) if selected else now
+        market_signature = None
+        if selected:
+            markets = (selected.option, selected.underlying)
+            market_signature = tuple(
+                tuple(tick.stale(quote.generation, effective) for tick in quote.values.values()) for quote in markets
+            )
+        bid, ask = current_quote("Bid", now), current_quote("Ask", now)
+        state = (selected, market_signature, bid, ask, draft.premium_basis)
+        if quote_used is not None and quote_used != current_quote(draft.premium_basis, now):
+            invalidate_result()
+            feedback.set_text("The premium quote used in this result is no longer available. "
+                              "Refresh the quote or choose manual premium.")
+            feedback.set_visibility(True)
+        if rendered_state == state:
+            return
+        previous = rendered_state
+        rendered_state = state
+        has_contract = selected is not None
+        for element in (manual_contract, manual_note):
+            element.set_visibility(not has_contract)
+        for element in (refresh, clear, premium_basis):
+            element.set_visibility(has_contract)
+        fields["quantity"].set_visibility(not selected or selected.option.contract.right == "P")
+        fields["premium"].set_visibility(draft.premium_basis == "Manual")
+        fields["premium"].set_enabled(not selected or selected.option.contract.currency == currency)
+
+        options = {"Manual": "Manual premium"}
+        for side, tick in (("Bid", bid), ("Ask", ask)):
+            if tick is not None:
+                options[side] = f"IBKR {side.lower()} · {quantity_amount(tick.value)}"
+            elif draft.premium_basis == side:
+                options[side] = f"IBKR {side.lower()} · unavailable"
+        updating_premium = True
+        try:
+            premium_basis.set_options(options, value=draft.premium_basis)
+        finally:
+            updating_premium = False
+
+        if selected and selected.option.contract.currency != currency:
+            status = f"Select {selected.option.contract.currency} as the review currency or clear the market contract."
+        elif draft.premium_basis != "Manual":
+            tick = bid if draft.premium_basis == "Bid" else ask
+            if tick is None:
+                status = "The chosen quote is unavailable or stale. Refresh the quote or choose manual premium."
+            else:
+                status = _quote_premium_note(tick, draft.premium_basis, selected.option.mode)
+        else:
+            status = ""
+        premium_status.set_text(status)
+        premium_status.set_visibility(bool(status))
+
+        if previous is not None and previous[:2] == state[:2]:
+            return
+        market.clear()
+        if selected:
+            with market:
+                market_quote_card(candidate_summary(selected.option, effective, underlying=selected.underlying),
+                                  selected.underlying, effective)
+                quote_details(markets, effective)
+                if selected.option.mode is None and not selected.option.values:
+                    ui.label("Contract qualified. Use Refresh quote to request market prices.").classes("st-muted text-sm")
+                if not selected.standard:
+                    ui.label("This contract is outside the standard equity option scope for scenario calculations."
+                             ).classes("st-attention text-sm")
+
+    def choose_contract(selected):
+        draft.selection = selected
+        draft.premium_basis = "Manual"
+        invalidate_result()
+        market_status.set_text("")
+        if not select_currency(selected.option.contract.currency):
+            fields["premium"].set_value(draft.field_values("premium", currency).get("premium", ""))
+            refresh_view()
+
+    def reset_contract(message=""):
+        draft.selection = None
+        draft.premium_basis = "Manual"
+        invalidate_result()
+        market_status.set_text(message)
+        fields["premium"].set_value(draft.field_values("premium", currency).get("premium", ""))
+        refresh_view()
+
+    async def refresh_quote():
+        selected = draft.selection
+        if selected is None:
+            return
+        refresh.disable()
+        market_status.set_text("Requesting IBKR prices…")
+        try:
+            response = await broker_connection.market_batch(selected.option.contract.con_id, selected.requested_mode)
+            if not still_current() or selected is not draft.selection:
+                return
+            market_status.set_text(response.message or response.status)
+            if not response.quotes:
+                return
+            different_contract = "IBKR returned different contract terms. The selected contract was cleared. Choose it again."
+            try:
+                received = MarketSelection.from_batch(response, selected.option.contract.con_id, selected.requested_mode)
+            except ValueError:
+                reset_contract(different_contract)
+                return
+            if (received.option.contract != selected.option.contract
+                    or received.underlying.contract.con_id != selected.underlying.contract.con_id):
+                reset_contract(different_contract)
+                return
+            draft.selection = received
+            invalidate_result()
+            refresh_view()
+        except (ValueError, OSError, RuntimeError) as exc:
+            if still_current() and selected is draft.selection:
+                market_status.set_text(str(exc) or "IBKR did not return a usable quote.")
+        finally:
+            if still_current():
+                refresh.enable()
+
+    def edited(key, value):
+        values = draft.field_values(key, currency)
+        if values.get(key, "") != (value or ""):
+            values[key] = value or ""
+            invalidate_result()
+
+    def choose_premium(event):
+        if not updating_premium and event.value in {"Manual", "Bid", "Ask"} and draft.premium_basis != event.value:
+            draft.premium_basis = event.value
+            invalidate_result()
+            refresh_view()
 
     async def submit():
-        nonlocal revision
-        revision += 1
+        nonlocal quote_used
+        invalidate_result()
         request = revision
-        output.clear()
-        set_observer_identity(None)
-        feedback.set_visibility(True)
+        selected = draft.selection
+        premium_basis_value = draft.premium_basis
         feedback.set_text("Reading dated option and share evidence…")
-
-        def decimal_field(name, label, optional=False):
-            value = (fields[name].value or "").strip()
-            if optional and not value:
-                return None
-            if not re.fullmatch(r"(?:\d+(?:\.\d+)?|\.\d+)", value) or len(value) > 40:
-                raise ValueError(f"Enter a nonnegative decimal for {label}.")
-            return Decimal(value)
-
+        feedback.set_visibility(True)
+        tick = None
         try:
-            try:
-                expiry = date.fromisoformat(fields["expiry"].value or "")
-            except ValueError:
-                raise ValueError("Choose a valid proposed expiration date.") from None
-            if expiry <= max(day, date.today()):
-                raise ValueError("Choose a proposed expiration after today and the statement cutoff.")
-            quantity = (fields["quantity"].value or "").strip()
-            if not re.fullmatch(r"\d{1,38}", quantity) or not int(quantity):
-                raise ValueError("Enter a positive whole number of contracts.")
-            data = await evaluate(day, currency, fields["underlying"].value or "", expiry,
-                                  decimal_field("strike", "strike"), int(quantity),
-                                  decimal_field("premium", "expected premium", optional=True))
+            right = "P"
+            if selected is None:
+                try:
+                    expiry = date.fromisoformat(fields["expiry"].value or "")
+                except ValueError:
+                    raise ValueError("Choose a valid proposed expiration date.") from None
+                if expiry <= max(day, date.today()):
+                    raise ValueError("Choose a proposed expiration after today and the statement cutoff.")
+                strike = _decimal_input(fields["strike"], "strike")
+                underlying = fields["underlying"].value or ""
+            else:
+                if not selected.standard:
+                    raise ValueError("Choose a supported standard equity option or reset to manual.")
+                option = selected.option.contract
+                if option.currency != currency:
+                    raise ValueError(f"Select {option.currency} as the review currency or clear the market contract.")
+                right, expiry, strike = option.right, selected.expiry, selected.strike
+                if expiry < date.today() or (right == "P" and expiry <= day):
+                    raise ValueError("Choose an unexpired option with an expiry after the statement cutoff.")
+                underlying = str(selected.underlying.contract.con_id)
+            if premium_basis_value == "Manual":
+                premium = _decimal_input(fields["premium"], "expected premium", optional=True)
+                premium_note = ("Manual premium assumption, before costs." if premium is not None
+                                else "No premium assumption selected.")
+            else:
+                tick = current_quote(premium_basis_value, monotonic())
+                if tick is None:
+                    raise ValueError("The chosen quote is unavailable or stale. Refresh the quote or choose manual premium.")
+                premium = tick.value
+                premium_note = _quote_premium_note(tick, premium_basis_value, selected.option.mode)
+            break_even = option_break_even(right, strike, premium) if premium is not None else None
+            if right == "P":
+                quantity = (fields["quantity"].value or "").strip()
+                if not re.fullmatch(r"\d{1,38}", quantity) or not int(quantity):
+                    raise ValueError("Enter a positive whole number of contracts.")
+                args = (day, currency, underlying, expiry, strike, int(quantity), premium)
+                data = await evaluate(*args, selected) if selected else await evaluate(*args)
         except SOURCE_ERRORS as exc:
             if request == revision and still_current():
                 feedback.set_text(str(exc))
             return
-        if request == revision and still_current():
-            review, holdings, identity = data
-            feedback.set_visibility(False)
-            with output:
-                _comparison(review, holdings, identity, dark)
-            set_observer_identity(identity.conid)
+        if request != revision or not still_current():
+            return
+        if tick is not None and tick != current_quote(premium_basis_value, monotonic()):
+            feedback.set_text("The chosen quote expired during the review. Refresh the quote or choose manual premium.")
+            return
+        feedback.set_visibility(False)
+        quote_used = tick
+        with output:
+            if right == "C":
+                with panel("Short-call scenario").classes("w-full"):
+                    _metric("Short-call break-even per share", _cash(break_even, currency))
+                    ui.label(premium_note).classes("st-muted text-sm")
+                    ui.label("Option-only at expiry. Strike plus premium excludes costs and any shares held. "
+                             "The historical short-put comparison applies to puts.").classes("st-muted text-sm")
+            else:
+                review, holdings, identity = data
+                _comparison(review, holdings, identity, dark, premium_note, break_even)
+                set_observer_identity(identity.conid)
 
+    pick.on_click(lambda: show_market(on_select=choose_contract))
+    clear.on_click(lambda: reset_contract())
+    refresh.on_click(refresh_quote)
+    premium_basis.on_value_change(choose_premium)
     button.on_click(submit)
-    for field in fields.values():
+    for key, field in fields.items():
+        field.on_value_change(lambda event, key=key: edited(key, event.value))
         field.on("keydown.enter", submit)
+    ui.timer(1, refresh_view)
+    refresh_view()

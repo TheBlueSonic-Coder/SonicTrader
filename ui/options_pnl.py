@@ -2,15 +2,17 @@
 
 from datetime import date
 
-from nicegui import ui
+from nicegui import run, ui
 
 from engine.dashboard import option_underlying
 from engine.execution import broker_conid
+from engine.live_market import inventory_market_anchor
 from engine.option_contracts import Contract, OptionEvent
 from engine.options_pnl import OptionRow, SnapshotError, load_options_pnl
 from engine.realised_pnl import OwnershipError
 from engine.strategies import load_performance_replays, underlying_identity
 from ui.broker_source import calculate, open_analytics
+from ui.live_market import show_market
 from ui.activity_controls import (
     OPTION_TABS, DetailScope, currency_amount, detail_url, historical_caption, instrument_scope, investor_table,
     money, panel, quantity_amount, related_views, source_reference, table_columns, update_query, workspace_filters,
@@ -214,7 +216,19 @@ async def options_pnl_page() -> None:
                     ui.label(item.issue.reason).classes("st-attention")
                 url = detail_url("/options", account, contract.currency, selected.period, underlying=label,
                                  members=selected.members, tab="history", wheel=selected.wheel)
-                ui.link("View contract history", f"{url}&contract={contract.conid}").classes("st-link")
+                async def check_market() -> None:
+                    right = "put" if contract.put_call == "P" else "call"
+                    title = f"{label} · {contract.strike:f} {right} · {contract.expiry}"
+                    anchor = await run.io_bound(inventory_market_anchor, result, item, title, today=date.today())
+                    if anchor:
+                        show_market(initial=anchor)
+                    else:
+                        ui.notify("Market checks require an unexpired standard equity option.", type="warning")
+
+                with ui.row().classes("items-center"):
+                    ui.link("View contract history", f"{url}&contract={contract.conid}").classes("st-link")
+                    if contract.expiry >= date.today() and contract.multiplier == 100:
+                        ui.button("Check market", on_click=check_market, icon="monitoring").props("outline no-caps")
                 with ui.expansion("Broker evidence").classes("w-full"):
                     ui.label(_terms(contract))
                     if item.issue:
@@ -294,6 +308,7 @@ async def options_pnl_page() -> None:
         with inventory_body:
             historical_caption()
             with panel("Open Positions"):
+                ui.button("Compare strikes", on_click=show_market, icon="compare_arrows").props("outline no-caps")
                 positions = investor_table(INVENTORY_COLUMNS, [], label="Position details", action=open_position, pagination=15
                                            ).props('no-data-label="No reconstructed option positions match these filters"')
         currencies = {row.currency for row in result.events if row.currency} | {row.contract.currency for row in result.inventory}
