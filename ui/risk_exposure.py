@@ -1,5 +1,6 @@
 """Dated portfolio exposure and market context for pre-trade review."""
 
+from asyncio import timeout
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -12,10 +13,14 @@ from engine.ibkr_connection import broker_connection
 from engine.live_market import MarketSelection, candidate_summary, market_clock, market_premium, option_break_even
 from engine.risk_holdings import share_exposure
 from engine.risk_observer import observe_risk
-from repository.ibkr_api import FEED_MODES, Instrument
+from repository.ibkr_api import FEED_MODES, Instrument, MarketValue
 from ui.activity_controls import chart_options, money, panel, quantity_amount
 from ui.broker_source import SOURCE_ERRORS
-from ui.live_market import market_quote_card, quote_details, show_market
+from ui.live_market import expired_price_receipts, market_quote_card, quote_details, show_market
+
+
+_QUOTE_REFRESH_SECONDS = 30
+_QUOTE_VISIBILITY_CHECK_SECONDS = 5
 
 
 def _day(value):
@@ -282,6 +287,22 @@ class PretradeDraft:
     selection: MarketSelection | None = None
     premium_basis: str = "Manual"
     prices: dict[tuple[str, Instrument | None], dict[str, str]] = field(default_factory=dict)
+    last_quote_prices: tuple[tuple[str, MarketValue], ...] = ()
+    quote_refresh_error: str = ""
+    next_quote_refresh: float = field(default_factory=lambda: monotonic() + _QUOTE_REFRESH_SECONDS)
+
+    def select_contract(self, selection: MarketSelection | None):
+        self.selection = selection
+        self.premium_basis = "Manual"
+        self.last_quote_prices = ()
+        self.quote_refresh_error = ""
+        self.next_quote_refresh = monotonic()
+
+    def quoted_premium(self, side, *, currency, now, generation):
+        selected = self.selection
+        if selected is None or self.quote_refresh_error or selected.option.contract.currency != currency:
+            return None
+        return market_premium(selected, side, now=now, generation=generation)
 
     def field_values(self, key: str, currency: str) -> dict[str, str]:
         if key not in ("strike", "premium"):
@@ -306,11 +327,18 @@ def _quote_premium_note(tick, side, mode):
             f"received {tick.received:%d %b %Y %H:%M:%S %Z}. Assumed premium before costs.")
 
 
+def _recent_option_prices(quote, now):
+    return tuple((side, tick) for side in ("Bid", "Ask")
+                 if (tick := quote.current_value(side, "", now)) is not None and tick.value > 0)
+
+
 def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_currency):
+    client = ui.context.client
     revision = 0
     quote_used = None
     rendered_state = None
     updating_premium = False
+    refreshing = False
 
     with panel("Review a proposed option").classes("w-full"):
         ui.label(f"Statement cutoff {_day(day)} · portfolio accounts · {currency}").classes("st-muted")
@@ -319,7 +347,10 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
             pick = ui.button("Choose market contract").props("outline no-caps")
             refresh = ui.button("Refresh quote").props("outline no-caps")
             clear = ui.button("Reset to manual").props("flat no-caps")
-            market_status = ui.label().classes("st-muted").props('role="status" aria-live="polite"')
+            market_status = ui.label(draft.quote_refresh_error).classes("st-muted").props(
+                'role="status" aria-live="polite"')
+        auto_refresh_note = ui.label(f"Quotes refresh about every {_QUOTE_REFRESH_SECONDS} seconds while this view is visible."
+                                     ).classes("st-muted text-sm")
 
         fields = {}
 
@@ -358,10 +389,14 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         set_observer_identity(None)
 
     def current_quote(side, now):
-        selected = draft.selection
-        if selected is None or selected.option.contract.currency != currency or side == "Manual":
+        return draft.quoted_premium(side, currency=currency, now=now, generation=broker_connection.market_generation)
+
+    def quote_basis(tick):
+        if tick is None:
             return None
-        return market_premium(selected, side, now=now, generation=broker_connection.market_generation)
+        selected = draft.selection
+        # A new receipt for the same price and feed does not change the reviewed premium.
+        return selected.generation, selected.option.mode, tick.value
 
     def refresh_view():
         nonlocal rendered_state, updating_premium
@@ -370,19 +405,32 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         selected = draft.selection
         now = monotonic()
         effective = market_clock(selected, now, broker_connection.market_generation) if selected else now
+        if draft.quote_refresh_error:
+            effective = float("inf")
         market_signature = None
+        stale_prices = ()
         if selected:
             markets = (selected.option, selected.underlying)
+            if not draft.last_quote_prices:
+                draft.last_quote_prices = (_recent_option_prices(selected.option, effective)
+                                           or tuple(expired_price_receipts(selected.option, effective)))
+            if effective != now:
+                stale_prices = draft.last_quote_prices
             stale_ticks = tuple(
                 tuple(tick.stale(quote.generation, effective) for tick in quote.values.values()) for quote in markets
             )
-            market_signature = (effective == now, stale_ticks)
-        bid, ask = current_quote("Bid", now), current_quote("Ask", now)
-        state = (selected, market_signature, bid, ask, draft.premium_basis)
-        if quote_used is not None and quote_used != current_quote(draft.premium_basis, now):
+            market_signature = (effective == now, stale_ticks, stale_prices)
+        premiums = {side: current_quote(side, now) for side in ("Bid", "Ask")}
+        selected_premium = premiums.get(draft.premium_basis)
+        state = (selected, market_signature, premiums, draft.premium_basis)
+        current_basis = quote_basis(selected_premium)
+        if quote_used is not None and quote_used != current_basis:
             invalidate_result()
-            feedback.set_text("The premium quote used in this result is no longer available. "
-                              "Refresh the quote or choose manual premium.")
+            if current_basis is None:
+                feedback.set_text("The premium quote used in this result is no longer available. "
+                                  "Refresh the quote or choose manual premium.")
+            else:
+                feedback.set_text("The premium quote changed. Review the proposal again.")
             feedback.set_visibility(True)
         if rendered_state == state:
             return
@@ -391,14 +439,14 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         has_contract = selected is not None
         for element in (manual_contract, manual_note):
             element.set_visibility(not has_contract)
-        for element in (refresh, clear, premium_basis):
+        for element in (refresh, clear, premium_basis, auto_refresh_note):
             element.set_visibility(has_contract)
         fields["quantity"].set_visibility(not selected or selected.option.contract.right == "P")
         fields["premium"].set_visibility(draft.premium_basis == "Manual")
         fields["premium"].set_enabled(not selected or selected.option.contract.currency == currency)
 
         options = {"Manual": "Manual premium"}
-        for side, tick in (("Bid", bid), ("Ask", ask)):
+        for side, tick in premiums.items():
             if tick is not None:
                 options[side] = f"IBKR {side.lower()} · {quantity_amount(tick.value)}"
             elif draft.premium_basis == side:
@@ -412,11 +460,10 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         if selected and selected.option.contract.currency != currency:
             status = f"Select {selected.option.contract.currency} as the review currency or clear the market contract."
         elif draft.premium_basis != "Manual":
-            tick = bid if draft.premium_basis == "Bid" else ask
-            if tick is None:
+            if selected_premium is None:
                 status = "The chosen quote is unavailable or stale. Refresh the quote or choose manual premium."
             else:
-                status = _quote_premium_note(tick, draft.premium_basis, selected.option.mode)
+                status = _quote_premium_note(selected_premium, draft.premium_basis, selected.option.mode)
         else:
             status = ""
         premium_status.set_text(status)
@@ -428,17 +475,16 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         if selected:
             with market:
                 market_quote_card(candidate_summary(selected.option, effective, underlying=selected.underlying),
-                                  selected.underlying, effective)
+                                  selected.underlying, effective, stale_prices=stale_prices)
                 quote_details(markets, effective)
-                if selected.option.mode is None and not selected.option.values:
-                    ui.label("Contract qualified. Use Refresh quote to request market prices.").classes("st-muted text-sm")
+                if selected.option.mode is None and not selected.option.values and not draft.quote_refresh_error:
+                    ui.label("Contract qualified. Waiting for the first quote.").classes("st-muted text-sm")
                 if not selected.standard:
                     ui.label("This contract is outside the standard equity option scope for scenario calculations."
                              ).classes("st-attention text-sm")
 
     def choose_contract(selected):
-        draft.selection = selected
-        draft.premium_basis = "Manual"
+        draft.select_contract(selected)
         invalidate_result()
         market_status.set_text("")
         if not select_currency(selected.option.contract.currency):
@@ -446,25 +492,38 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
             refresh_view()
 
     def reset_contract(message=""):
-        draft.selection = None
-        draft.premium_basis = "Manual"
+        draft.select_contract(None)
         invalidate_result()
         market_status.set_text(message)
         fields["premium"].set_value(draft.field_values("premium", currency).get("premium", ""))
         refresh_view()
 
-    async def refresh_quote():
+    def quote_refresh_failed(reason):
+        draft.quote_refresh_error = reason
+        market_status.set_text(reason)
+        refresh_view()
+
+    async def refresh_quote(*, automatic=False):
+        nonlocal refreshing
         selected = draft.selection
-        if selected is None:
+        if selected is None or refreshing or not still_current():
             return
+        refreshing = True
+        draft.next_quote_refresh = monotonic() + _QUOTE_REFRESH_SECONDS
         refresh.disable()
-        market_status.set_text("Requesting IBKR prices…")
+        if not automatic:
+            market_status.set_text("Requesting IBKR prices…")
         try:
             response = await broker_connection.market_batch(selected.option.contract.con_id, selected.requested_mode)
             if not still_current() or selected is not draft.selection:
                 return
-            market_status.set_text(response.message or response.status)
-            if not response.quotes:
+            if response.status == "Busy":
+                draft.next_quote_refresh = monotonic() + _QUOTE_VISIBILITY_CHECK_SECONDS
+                if not automatic:
+                    market_status.set_text(response.message)
+                return
+            if len(response.quotes) < 2:
+                quote_refresh_failed(response.message or "IBKR did not return a usable quote. Choose manual premium to continue.")
                 return
             different_contract = "IBKR returned different contract terms. The selected contract was cleared. Choose it again."
             try:
@@ -476,15 +535,40 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
                     or received.underlying.contract.con_id != selected.underlying.contract.con_id):
                 reset_contract(different_contract)
                 return
+            effective = market_clock(received, monotonic(), broker_connection.market_generation)
+            prices = _recent_option_prices(received.option, effective)
+            if not prices:
+                quote_refresh_failed(response.message or "IBKR did not return an option bid or ask. Choose manual premium to continue.")
+                return
             draft.selection = received
-            invalidate_result()
+            draft.last_quote_prices = prices
+            draft.quote_refresh_error = ""
+            market_status.set_text("" if automatic else response.message or response.status)
             refresh_view()
         except (ValueError, OSError, RuntimeError) as exc:
             if still_current() and selected is draft.selection:
-                market_status.set_text(str(exc) or "IBKR did not return a usable quote.")
+                quote_refresh_failed(str(exc) or "IBKR did not return a usable quote. Choose manual premium to continue.")
         finally:
+            refreshing = False
             if still_current():
                 refresh.enable()
+
+    async def refresh_visible_quote():
+        selected = draft.selection
+        if (not still_current() or refreshing or selected is None or selected.expiry < date.today()
+                or selected.option.contract.currency != currency or monotonic() < draft.next_quote_refresh
+                or not client.has_socket_connection or not broker_connection.can_test):
+            return
+        try:
+            async with timeout(2):
+                visible = await client.run_javascript("""
+                    document.visibilityState === 'visible' && !document.querySelector('.st-market-dialog')
+                """)
+        except (TimeoutError, RuntimeError):
+            return
+        if (visible and selected is draft.selection and client.has_socket_connection
+                and broker_connection.can_test and monotonic() >= draft.next_quote_refresh):
+            await refresh_quote(automatic=True)
 
     def edited(key, value):
         values = draft.field_values(key, currency)
@@ -506,7 +590,7 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         premium_basis_value = draft.premium_basis
         feedback.set_text("Reading dated option and share evidence…")
         feedback.set_visibility(True)
-        tick = None
+        used_basis = None
         try:
             right = "P"
             if selected is None:
@@ -536,6 +620,7 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
                 tick = current_quote(premium_basis_value, monotonic())
                 if tick is None:
                     raise ValueError("The chosen quote is unavailable or stale. Refresh the quote or choose manual premium.")
+                used_basis = quote_basis(tick)
                 premium = tick.value
                 premium_note = _quote_premium_note(tick, premium_basis_value, selected.option.mode)
             break_even = option_break_even(right, strike, premium) if premium is not None else None
@@ -551,11 +636,11 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
             return
         if request != revision or not still_current():
             return
-        if tick is not None and tick != current_quote(premium_basis_value, monotonic()):
-            feedback.set_text("The chosen quote expired during the review. Refresh the quote or choose manual premium.")
+        if used_basis is not None and used_basis != quote_basis(current_quote(premium_basis_value, monotonic())):
+            feedback.set_text("The chosen quote expired or changed during the review. Review the proposal again or choose manual premium.")
             return
         feedback.set_visibility(False)
-        quote_used = tick
+        quote_used = used_basis
         with output:
             if right == "C":
                 with panel("Short-call scenario").classes("w-full"):
@@ -577,4 +662,5 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         field.on_value_change(lambda event, key=key: edited(key, event.value))
         field.on("keydown.enter", submit)
     ui.timer(1, refresh_view)
+    ui.timer(_QUOTE_VISIBILITY_CHECK_SECONDS, refresh_visible_quote, immediate=False)
     refresh_view()
