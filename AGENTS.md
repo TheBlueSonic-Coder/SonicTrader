@@ -53,3 +53,23 @@ Avoid repeating completed investigations unless existing evidence is insufficien
 - Create a descriptive Git commit after each completed development milestone once its regression checks pass. Stage only the reviewed files for that milestone.
 - Document significant architectural decisions in `docs/`.
 - Report any proposed architectural changes before implementing them.
+
+## Specialists and independent review
+
+The original SonicTrade Agency Lab briefs are tracked in [docs/specialists](docs/specialists/). Use them as project guidance when briefing a matching catalogue role or another available subagent.
+
+| Specialist | Intended responsibility |
+| --- | --- |
+| [Analytics Reporter](docs/specialists/analytics-reporter.toml) | Investigate trading questions, establish the verified sample and reproduce financial measures with explicit denominators, exclusions and assumptions. |
+| [Data Visualization Engineer](docs/specialists/data-visualization-engineer.toml) | Choose honest chart encodings, scales, units and interactions for the trader's question. Make results interpretable without relying on colour or hover. |
+| [Evidence Collector](docs/specialists/evidence-collector.toml) | Exercise the actual NiceGUI routes in a local browser, pair screenshots with assertions or recorded outcomes, and report reproducible issues and untested scope. |
+| [Reality Checker](docs/specialists/reality-checker.toml) | Independently reproduce key calculations, challenge evidence and coverage assumptions, and verify implementation boundaries and reported results. |
+| [Performance Benchmarker](docs/specialists/performance-benchmarker.toml) | Compare relevant baselines under comparable conditions and measure cold projection, warm aggregation and browser latency separately. Report sample counts, medians and observed ranges. |
+
+The coordinating Codex agent may select and delegate to the specialists that fit an assignment. A task can use none, one or several. Write an assignment-specific brief with the question, allowed sources, file ownership, expected evidence and scope of review. Catalogue roles can complement the Lab briefs. For example, use UI Designer for component and layout work or Software Architect for integration design.
+
+Where practical, have someone other than the implementer independently verify material calculation, behaviour or performance claims. Use controlled fixtures or independently computed expected results and record what the review covered. If roles must overlap, describe the verification that was performed and identify any remaining gaps.
+
+Separate original broker observations, derived figures and assumptions. State the relevant dates, accounts, currencies and sample limits. Account for overlapping positions or correlated trades when interpreting results, and use descriptive findings when the evidence cannot support stronger inference.
+
+Keep real investor evidence local and use read-only access to original broker data. Use fictional browser fixtures for shareable screenshots and traces. Keep investor data, credentials and machine-specific paths out of reusable briefs and tracked evidence.
