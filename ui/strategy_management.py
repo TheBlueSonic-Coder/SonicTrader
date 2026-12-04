@@ -2,15 +2,18 @@
 
 from collections import defaultdict
 from dataclasses import replace
+from datetime import date
 
 from nicegui import run, ui
 
 from engine.broker_sources import sources
 from engine.execution import Cash
+from engine.live_market import strategy_market_anchor, wheel_reference
 from engine.strategy_holdings import CoveredCall, Holding, HoldingLot
 from engine.strategy_management import Management, Position, available_quantity, prepare_grouping
 from engine.strategies import Execution
 from repository.strategy_decisions import StrategyDecisionError
+from ui.live_market import show_market
 from ui.activity_controls import (
     DetailScope, chart_options, instrument_scope, investor_table, money, panel, quantity_amount,
     related_views, share_price as _share_entry, source_reference,
@@ -324,6 +327,10 @@ class StrategyWorkspace:
                 ui.label(f"Effective strategy cost · {money(lot.wheel_cost, currency)}")
             with ui.expansion("Broker evidence").classes("w-full"):
                 _stock_evidence(row, self.evidence)
+            reference = wheel_reference(lot, self.model.analysis.accounts[row.account], today=date.today())
+            if reference:
+                ui.button("Compare call strikes", on_click=lambda: show_market(wheel=reference), icon="compare_arrows"
+                          ).props("outline no-caps")
             if position := by_origin.get(row.stock_origin.source.version_id):
                 ui.button("View wheel lifecycle", on_click=lambda: self._show_position(position)).props("flat no-caps")
             ui.button("Close", on_click=dialog.close).props("flat no-caps").classes("self-end")
@@ -365,6 +372,10 @@ class StrategyWorkspace:
                      f"Realised equity P&L {money(_net(position.contributions, 'equity'), position.currency)}")
             if position.issue:
                 ui.label(position.issue).classes("st-attention")
+            market = strategy_market_anchor(position, model.analysis, today=date.today())
+            if market:
+                ui.button("Check market", on_click=lambda: show_market(initial=market), icon="monitoring"
+                          ).props("outline no-caps")
             if position.payoff:
                 _payoff(position, self.is_dark())
             with panel("Remaining exposure"):
