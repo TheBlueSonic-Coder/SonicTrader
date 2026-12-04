@@ -8,7 +8,7 @@ from nicegui import ui
 
 from engine.ibkr_connection import broker_connection
 from engine.live_market import MarketSelection, candidate_summary, position_summary, wheel_gap
-from repository.ibkr_api import FEED_MODES
+from repository.ibkr_api import COMPETING_MARKET_SESSION, FEED_MODES
 from ui.activity_controls import investor_table, money, panel, quantity_amount, table_columns
 from ui.market_handoff import send_to_risk
 from ui.option_picker import ContractPicker
@@ -75,7 +75,12 @@ def _quote_state(quote, now):
 
 
 def _quote_caption(quote, now):
-    return f"{_mode(quote)} · {_quote_state(quote, now)}"
+    if quote.error_code == COMPETING_MARKET_SESSION:
+        return "Prices unavailable · Competing IBKR session"
+    state = _quote_state(quote, now)
+    if state == "Stale prices":
+        return f"{state} · Previous feed: {_mode(quote)}"
+    return f"{_mode(quote)} · {state}"
 
 
 def _price_pair(candidate):
@@ -328,7 +333,9 @@ def show_market(anchors=(), *, initial=None, wheel=None, on_select=None):
         now = float("inf") if invalidated else monotonic()
         quotes = batch.quotes if batch else ()
         if invalidated:
-            set_feedback("The IBKR session changed. Request a new quote to refresh this snapshot.")
+            message = (batch.message if any(quote.error_code == COMPETING_MARKET_SESSION for quote in quotes)
+                       else "The IBKR session changed. Request a new quote to refresh this snapshot.")
+            set_feedback(message)
         underlying = quotes[0] if quotes else None
         candidates = [candidate_summary(quote, now, underlying=underlying) for quote in quotes[1:]]
         if use is not None:

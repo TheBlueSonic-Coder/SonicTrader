@@ -27,7 +27,8 @@ COMPARISON_QUALIFICATION_SECONDS = 7
 DISCOVERY_CACHE_SECONDS = 120
 DISCOVERY_CACHE_ENTRIES = 16
 DISCOVERY_SERIES_LIMIT = 1024
-MARKET_DATA_DENIALS = frozenset({354, 10089, 10168, 10186, 10197})
+COMPETING_MARKET_SESSION = 10197
+MARKET_DATA_DENIALS = frozenset({354, 10089, 10168, 10186, COMPETING_MARKET_SESSION})
 GREEK_TICKS = {10: 'Bid', 11: 'Ask', 12: 'Last', 13: 'Model',
                80: 'Bid', 81: 'Ask', 82: 'Last', 83: 'Model'}
 
@@ -292,14 +293,23 @@ class IBKRAdapter:
     def _position(self, row):
         self.book.position(row)
 
+    @staticmethod
+    def _quote_error(quote, code, message):
+        if quote.error_code in MARKET_DATA_DENIALS:
+            return
+        quote.error_code = code
+        quote.message = f'IBKR {code} · {message}'
+        if code in MARKET_DATA_DENIALS:
+            quote.invalidate()
+
     def _error(self, req, code, message, contract):
-        if quote := self.streams.get(req):
-            if quote.error_code in MARKET_DATA_DENIALS:
-                return
-            quote.error_code = code
-            quote.message = f'IBKR {code} · {message}'
-            if code in MARKET_DATA_DENIALS:
-                quote.invalidate()
+        if code == COMPETING_MARKET_SESSION:
+            # The paper feed can be displaced for every instrument, even when IBKR names one request.
+            for quote in self.streams.values():
+                self._quote_error(quote, code, message)
+            self.on_notice(code, message)
+        elif quote := self.streams.get(req):
+            self._quote_error(quote, code, message)
         elif not (code == 200 and contract is not None and contract.secType == 'OPT' and not contract.conId):
             self.on_notice(code, message)
 

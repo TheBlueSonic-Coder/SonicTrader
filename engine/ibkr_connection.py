@@ -7,7 +7,8 @@ from datetime import date
 from time import monotonic
 
 from repository.ibkr_api import (
-    AccountBook, BALANCE_LABELS, FEED_MODES, LEDGER_LABELS, IBKRAdapter, Instrument, Quote, UnderlyingChoice, utcnow,
+    AccountBook, BALANCE_LABELS, COMPETING_MARKET_SESSION, FEED_MODES, LEDGER_LABELS,
+    IBKRAdapter, Instrument, Quote, UnderlyingChoice, utcnow,
 )
 from repository.user_store import BrokerEndpoint, load_broker_endpoint, save_broker_endpoint
 
@@ -73,12 +74,15 @@ class BrokerConnection:
             task.cancel()
         setattr(self, name, None)
 
-    def _invalidate_market(self):
+    def _invalidate_quote_snapshots(self):
         self.market_generation += 1
-        if self._adapter is not None:
-            self._adapter.invalidate_contract_discovery()
         for quote in (*self.quotes, *self._batch_quotes):
             quote.invalidate()
+
+    def _invalidate_market(self):
+        self._invalidate_quote_snapshots()
+        if self._adapter is not None:
+            self._adapter.invalidate_contract_discovery()
         for task in (self._batch, self._discovery):
             if task is not None and not task.done():
                 task.cancel()
@@ -202,7 +206,10 @@ class BrokerConnection:
             self.state, self.detail = 'Settings required', f'IBKR {code} · {message}'
             return
         adapter = self._adapter
-        if code == 1100:
+        if code == COMPETING_MARKET_SESSION:
+            self._invalidate_quote_snapshots()
+            self.detail = f'IBKR {code} · {message}'
+        elif code == 1100:
             self._upstream = adapter.market_available = False
             self._invalidate_market()
             self.account_status, self.detail = 'Stale', f'IBKR {code} · {message}'
@@ -365,12 +372,12 @@ class BrokerConnection:
         complete = sum(bid is not None and ask is not None and bid.value <= ask.value for bid, ask in pairs)
         observed = any(bid is not None or ask is not None for bid, ask in pairs)
         errors = {quote.error_code for quote in quotes if quote.error_code is not None}
-        if errors & MARKET_ENTITLEMENT_ERRORS:
+        if COMPETING_MARKET_SESSION in errors:
+            message = 'IBKR reported a competing market-data session.'
+            status = 'Unavailable'
+        elif errors & MARKET_ENTITLEMENT_ERRORS:
             message = 'IBKR reported limited or unavailable market-data permissions.'
             status = 'Partial' if observed else 'Entitlement unavailable'
-        elif 10197 in errors:
-            message = 'IBKR reported a competing market-data session.'
-            status = 'Partial' if observed else 'Unavailable'
         elif errors:
             message = 'IBKR could not supply all requested quote data.'
             status = 'Partial' if observed else 'Unavailable'
