@@ -88,6 +88,12 @@ class FundsPosting:
 
 
 @dataclass(frozen=True)
+class OpenPosition:
+    attributes: dict[str, str]
+    source: StatementRef
+
+
+@dataclass(frozen=True)
 class Statement:
     account_id: int
     start: str
@@ -100,6 +106,7 @@ class Statement:
     base_currency: str = ""
     broker_account: str = ""
     closed: str = ""
+    open_positions: tuple[OpenPosition, ...] = ()
 
 
 class _FlexTree(ET.TreeBuilder):
@@ -289,12 +296,23 @@ def _read_flex_file(file_id, name, digest, xml, accounts, stored) -> tuple[State
                 if row.tag != "StatementOfFundsLine" or len(row) or row.get("accountId", account) != account:
                     raise ValueError(f"Unsupported funds row at {address}")
                 fund_rows.append(FundsPosting(row.attrib, StatementRef(file_id, name, digest, address)))
+        positions = sections.get("OpenPositions")
+        position_rows = ()
+        if positions is not None and _count_matches(positions) and all(
+            row.tag == "OpenPosition" and not len(row) and row.get("accountId", account) == account
+            for row in positions
+        ):
+            position_rows = tuple(
+                OpenPosition(row.attrib, StatementRef(file_id, name, digest, f"{locator}/OpenPositions/OpenPosition[{index}]"))
+                for index, row in enumerate(positions, 1)
+            )
         statements.append(Statement(
             accounts[account], statement.get("fromDate", ""), statement.get("toDate", ""),
             info.get("dateOpened", "") if info is not None else "", transfers is not None,
             StatementRef(file_id, name, digest, locator), tuple(transfer_rows), tuple(fund_rows),
             info.get("currency", "") if info is not None else "", account,
             closed=info.get("dateClosed", "") if info is not None else "",
+            open_positions=position_rows,
         ))
     if stored:
         raise ValueError("The database contains extra occurrences absent from the XML")

@@ -198,11 +198,28 @@ def _comparison(review, holdings, identity, dark):
         if holdings is None:
             ui.label(identity.reason or "Share evidence is unavailable.").classes("st-muted")
         else:
-            for label, value in (("Long shares", holdings.long_shares), ("Short shares", holdings.short_shares),
-                                 ("Long shares from verified put assignments", holdings.assigned_shares)):
-                _metric(label, "Unavailable" if value is None else quantity_amount(value))
-            if holdings.reason:
-                ui.label(holdings.reason).classes("st-muted")
+            broker_accounts = [(index, item) for index, item in enumerate(holdings.accounts, 1)
+                               if item.broker_position is not None]
+            if broker_accounts:
+                with ui.element("h3"):
+                    ui.label("IBKR Open Positions")
+                for index, item in broker_accounts:
+                    position = item.broker_position
+                    name = position.symbol or f"IBKR {position.conid}"
+                    side = "short shares" if position.quantity < 0 else "long shares" if position.quantity else "shares"
+                    _metric(f"{name} · {_day(position.as_of)} · Account {index}",
+                            f"{quantity_amount(position.quantity.copy_abs())} {side}")
+                    ui.label(f"Holdings replay · {item.reason}").classes("st-muted text-sm")
+                ui.label(
+                    "These broker-reported share counts cover the accounts listed above. "
+                    "Replay-derived cost basis, stock P&L and put-assignment origin are unavailable for these positions."
+                ).classes("st-muted text-sm")
+            else:
+                for label, value in (("Long shares", holdings.long_shares), ("Short shares", holdings.short_shares),
+                                     ("Long shares from verified put assignments", holdings.assigned_shares)):
+                    _metric(label, "Unavailable" if value is None else quantity_amount(value))
+                if holdings.reason:
+                    ui.label(holdings.reason).classes("st-muted")
             with ui.expansion("Share coverage details").classes("w-full"):
                 for index, item in enumerate(holdings.accounts, 1):
                     _metric(f"Account {index} · {item.status}",

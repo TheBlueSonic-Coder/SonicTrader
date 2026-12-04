@@ -1,7 +1,7 @@
 """Source-dated equity lots for an exact underlying in the pre-trade review."""
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -10,6 +10,7 @@ from typing import Literal
 
 from engine.equity_holdings import EquityHoldings, project_equity_holdings
 from engine.execution import EXECUTION_CONTEXT, broker_conid, per_share
+from engine.risk_pretrade_context import BrokerSharePosition, dated_stock_positions
 from engine.statement_coverage import Coverage, verified_account_closures, with_account_closures
 from engine.strategies import project_performance_history, underlying_identity
 from repository.sonictax_snapshot import History
@@ -74,6 +75,7 @@ class PretradeHoldingAccount:
     current: PretradeHoldingSnapshot | None = None
     last_observed: PretradeHoldingSnapshot | None = None
     closed: date | None = None
+    broker_position: BrokerSharePosition | None = None
 
     @property
     def long_shares(self) -> Fraction | None:
@@ -127,6 +129,7 @@ class PretradeHoldings:
 class PretradeHoldingsSource:
     as_of: date
     holdings: EquityHoldings
+    broker_positions: dict[tuple[int, str], BrokerSharePosition] = field(default_factory=dict)
 
 
 def load_pretrade_holdings(
@@ -137,7 +140,8 @@ def load_pretrade_holdings(
     options, equity = project_performance_history(transactions, statements, load_ownership(ownership_path), as_of)
     holdings = project_equity_holdings(equity, underlying_identity(options, equity), as_of, None)
     closures = verified_account_closures(history) if closed_accounts is None else closed_accounts
-    return PretradeHoldingsSource(as_of, replace(holdings, coverage=with_account_closures(holdings.coverage, closures)))
+    holdings = replace(holdings, coverage=with_account_closures(holdings.coverage, closures))
+    return PretradeHoldingsSource(as_of, holdings, dated_stock_positions(statements, as_of))
 
 
 def _currency_breakdown(currency: str, lots: list[PretradeHoldingLot]) -> PretradeHoldingCurrency:
@@ -188,10 +192,12 @@ def _holding_account(
         )
     scope = tuple(row for row in holdings.balances if row.account == account and row.underlying == root)
     other = tuple(sorted({row.currency for row in scope if row.currency != currency}))
+    broker_position = source.broker_positions.get((account, underlying))
     if through is None:
         return PretradeHoldingAccount(
             account, root, "Unavailable", None,
             coverage.limitation or "No verified statement coverage reaches this account.", other,
+            broker_position=broker_position,
         )
 
     issues = [row.issue for row in scope if row.issue]
@@ -203,6 +209,7 @@ def _holding_account(
         return PretradeHoldingAccount(
             account, root, "Partial", earliest.moment.date(),
             f"{earliest.status}. {earliest.reason}", other,
+            broker_position=broker_position,
         )
 
     lots = []
@@ -228,7 +235,7 @@ def _holding_account(
     if through != day:
         return PretradeHoldingAccount(
             account, root, "Stale", through, coverage.limitation or "Verified holdings end before the selected date.",
-            other, last_observed=observed,
+            other, last_observed=observed, broker_position=broker_position,
         )
     return PretradeHoldingAccount(account, root, "Verified", through, "", other, current=observed)
 

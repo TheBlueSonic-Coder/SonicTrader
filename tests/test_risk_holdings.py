@@ -1,6 +1,10 @@
 from decimal import Decimal
 
+import pytest
+
 from engine.risk_holdings import load_pretrade_holdings, pretrade_holdings
+from engine.risk_pretrade_context import dated_stock_positions, resolve_underlying
+from engine.risk_workspace import RiskWorkspace
 from repository.sonictax_snapshot import read_history
 from test_equity_movements import _confirm, _legs, _stock_action
 from test_insights import put
@@ -140,3 +144,71 @@ def test_issue_after_verified_cutoff_does_not_overwrite_the_earlier_snapshot(dat
     account, = result.accounts
     assert account.last_observed.through == day(THURSDAY)
     assert account.last_observed.long_shares == 12
+
+
+def _position(conid="101", symbol="NOVA", **fields):
+    return dict(conid=conid, symbol=symbol, assetCategory="STK", levelOfDetail="SUMMARY", position="12.5",
+                side="Long", reportDate=NEXT_FRIDAY, currency="USD") | fields
+
+
+def test_blocked_merger_shows_exact_broker_position_separately_from_holdings_replay(database, tmp_path):
+    positions = [
+        _position(costBasisMoney="600", fifoPnlUnrealized="85"),
+        _position("200", "CHECK", position="500"),
+        _position(levelOfDetail="LOT", position="5"),
+        _position(model="Subset", position="8"),
+    ]
+    statement(database, trades=[
+        trade("predecessor", MONDAY, "20", "10", conid="100", symbol="ORBIT"),
+        trade("other", MONDAY, "3", "20", conid="200", symbol="CHECK"),
+    ], actions=[
+        _stock_action("surrender", "TC", "100", "-20", group="merger", symbol="ORBIT", description="5 FOR 8"),
+        _stock_action("delivery", "TC", "101", "12.5", group="merger", symbol="NOVA", description="5 FOR 8"),
+    ], open_positions=positions)
+    statement(database, start=NEXT_FRIDAY, open_positions=[positions[0]])
+    history = read_history(database)
+    workspace = RiskWorkspace(history=history, ownership_path=tmp_path / "user.sqlite")
+    cutoff = day(NEXT_FRIDAY)
+    _, report, identity = workspace.pretrade(cutoff, "USD", "NOVA", day("2026-02-20"), Decimal("20"), 1, None)
+
+    assert identity.conid == "101" and report.status == "Partial"
+    assert (report.current, report.long_shares, report.assigned_shares, report.stock_cost) == (None, None, None, None)
+    account, = report.accounts
+    assert account.lots == () and account.current is None
+    assert "Final settlement" in account.reason and account.through == day(FRIDAY)
+    observation = account.broker_position
+    assert (observation.symbol, observation.conid, observation.as_of, observation.quantity) == (
+        "NOVA", "101", cutoff, Decimal("12.5"),
+    )
+    assert len(observation.sources) == 2
+    assert observation.sources[0].locator.endswith("/OpenPositions/OpenPosition[1]")
+    assert len(history[0]) == 4  # The summaries never become transactions.
+
+    other, = pretrade_holdings(source(database, tmp_path, NEXT_FRIDAY), underlying="200", currency="USD").accounts
+    assert other.long_shares == 3 and other.broker_position is None
+    predecessor, = pretrade_holdings(source(database, tmp_path, NEXT_FRIDAY), underlying="100", currency="USD").accounts
+    assert predecessor.broker_position is None
+    assert not dated_stock_positions(history[1], day("2026-01-15"))
+    assert not dated_stock_positions(history[1], day("2026-01-17"))
+    assert resolve_underlying(history, day("2026-01-15"), "NOVA").conid is None
+
+
+@pytest.mark.parametrize("change", [{"position": "13"}, {"position": "invalid"}, {"side": "Short"}])
+def test_inconsistent_dated_summary_does_not_supply_a_share_position(database, change):
+    statement(database, open_positions=[_position()])
+    statement(database, start=NEXT_FRIDAY, open_positions=[_position(**change)])
+    _, statements = read_history(database)
+    assert not dated_stock_positions(statements, day(NEXT_FRIDAY))
+
+
+def test_dated_stock_summary_keeps_account_and_exact_security_identity(database):
+    statement(database, account="FIRST", open_positions=[_position(position="-2.5", side="Short")])
+    statement(database, account="SECOND", open_positions=[_position(conid="102"), _position(assetCategory="OPT")])
+    history = read_history(database)
+    cutoff = day(NEXT_FRIDAY)
+    observed = dated_stock_positions(history[1], cutoff)
+    assert {(item.conid, item.quantity) for item in observed.values()} == {
+        ("101", Decimal("-2.5")), ("102", Decimal("12.5")),
+    }
+    assert "ambiguous" in resolve_underlying(history, cutoff, "NOVA").reason
+    assert resolve_underlying(history, cutoff, "101").conid == "101"

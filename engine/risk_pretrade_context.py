@@ -3,10 +3,11 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 
-from engine.broker_activity import effective_version
-from engine.execution import broker_conid, event_day
-from repository.sonictax_snapshot import History
+from engine.broker_activity import broker_day, effective_version
+from engine.execution import broker_conid, broker_number, event_day
+from repository.sonictax_snapshot import History, Statement, StatementRef
 
 
 @dataclass(frozen=True)
@@ -14,6 +15,47 @@ class UnderlyingIdentity:
     conid: str | None
     label: str
     reason: str = ""
+
+
+@dataclass(frozen=True)
+class BrokerSharePosition:
+    symbol: str
+    conid: str
+    as_of: date
+    quantity: Decimal
+    sources: tuple[StatementRef, ...]
+
+
+def dated_stock_positions(statements: tuple[Statement, ...], as_of: date) -> dict[tuple[int, str], BrokerSharePosition]:
+    """Use agreeing account-level stock summaries for the exact statement cutoff."""
+    candidates = defaultdict(list)
+    for statement in statements:
+        start = broker_day(statement.start)
+        if start is None or start > as_of or broker_day(statement.end) != as_of:
+            continue
+        for row in statement.open_positions:
+            attrs = row.attributes
+            conid = broker_conid(attrs)
+            if (not conid or attrs.get("assetCategory") != "STK" or attrs.get("levelOfDetail") != "SUMMARY"
+                    or attrs.get("model", "").strip() or broker_day(attrs.get("reportDate")) != as_of):
+                continue
+            try:
+                quantity = broker_number(attrs.get("position"))
+            except ValueError:
+                quantity = None
+            side = attrs.get("side", "").strip().casefold()
+            if quantity is not None and (
+                side not in ("", "long", "short") or side == "long" and quantity < 0 or side == "short" and quantity > 0
+            ):
+                quantity = None
+            candidates[statement.account_id, conid].append((quantity, attrs.get("symbol", "").strip(), row.source))
+
+    positions = {}
+    for key, rows in candidates.items():
+        quantity, symbol, _ = rows[0]
+        if quantity is not None and all(row[:2] == (quantity, symbol) for row in rows):
+            positions[key] = BrokerSharePosition(symbol, key[1], as_of, quantity, tuple(row[2] for row in rows))
+    return positions
 
 
 def _identity(attributes: dict) -> tuple[str, str]:
@@ -61,6 +103,11 @@ def resolve_underlying(history: History, as_of: date, value: str) -> UnderlyingI
             labels.setdefault(conid, (day, ""))
         if name:
             by_name[name.casefold()].add(conid)
+
+    for position in dated_stock_positions(history[1], as_of).values():
+        if position.symbol:
+            by_name[position.symbol.casefold()].add(position.conid)
+        labels[position.conid] = max(labels.get(position.conid, (date.min, "")), (position.as_of, position.symbol))
 
     if entered in labels:
         conid = entered
