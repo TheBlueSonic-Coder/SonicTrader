@@ -8,6 +8,7 @@ import struct
 import pytest
 
 from engine.ibkr_connection import BrokerConnection
+from repository.ibkr_api import IBKRAdapter
 from repository.user_store import BrokerEndpoint
 
 
@@ -167,4 +168,73 @@ def test_read_only_socket_protocol(flow):
             if compare and not discover:
                 prefix.extend([78, 9, 9, 9, 9, 9, 9])
             assert outbound == prefix + [59] + [1] * len(subscriptions) + [2] * len(subscriptions)
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(find_spec('ib_async') is None, reason='optional IBKR dependency absent')
+def test_market_metadata_requests_retire_sdk_state_and_discard_late_rows(monkeypatch):
+    from ib_async.wrapper import RequestError
+
+    async def scenario():
+        adapter = IBKRAdapter(lambda: None, lambda *_args: None)
+        client, wrapper = adapter._ib.client, adapter._ib.wrapper
+        callbacks = client.decoder.wrapper
+        ids = []
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(client, "getReqId", iter(range(100, 110)).__next__)
+
+        def assert_retired(req):
+            assert req not in wrapper._futures
+            assert req not in wrapper._results
+            assert req not in wrapper._reqId2Contract
+
+        def send_symbols(req, pattern):
+            assert pattern == "TEST"
+            ids.append(req)
+            loop.call_soon(callbacks.symbolSamples, req, ["explicit result"])
+
+        monkeypatch.setattr(client, "reqMatchingSymbols", send_symbols)
+        assert await adapter._metadata_request("reqMatchingSymbols", "TEST") == ["explicit result"]
+        assert_retired(ids.pop())
+
+        contract = adapter._contract(conId=20, exchange="SMART")
+
+        def send_error(req, _contract):
+            ids.append(req)
+            loop.call_soon(callbacks.error, req, 200, "No synthetic match", "")
+
+        monkeypatch.setattr(client, "reqContractDetails", send_error)
+        with pytest.raises(RequestError, match="No synthetic match"):
+            await adapter._contract_details(contract)
+        assert_retired(ids.pop())
+
+        monkeypatch.setattr(client, "reqContractDetails", lambda req, _: ids.append(req))
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0):
+                await adapter._contract_details(contract)
+        contract_req = ids.pop()
+        assert_retired(contract_req)
+        callbacks.contractDetails(contract_req, object())
+        callbacks.bondContractDetails(contract_req, object())
+        callbacks.contractDetailsEnd(contract_req)
+        assert_retired(contract_req)
+
+        started = asyncio.Event()
+
+        def send_chain(req, *_args):
+            ids.append(req)
+            started.set()
+
+        monkeypatch.setattr(client, "reqSecDefOptParams", send_chain)
+        pending = asyncio.create_task(adapter._metadata_request("reqSecDefOptParams", "TEST", "", "STK", 20))
+        await started.wait()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        chain_req = ids.pop()
+        assert_retired(chain_req)
+        callbacks.securityDefinitionOptionParameter(chain_req, "SMART", 20, "TEST", "100", [], [])
+        callbacks.securityDefinitionOptionParameterEnd(chain_req)
+        assert_retired(chain_req)
+
     asyncio.run(scenario())

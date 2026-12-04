@@ -12,7 +12,7 @@ from engine.ibkr_connection import broker_connection
 from engine.live_market import MarketSelection, candidate_summary, market_clock, market_premium, option_break_even
 from engine.risk_holdings import share_exposure
 from engine.risk_observer import observe_risk
-from repository.ibkr_api import FEED_MODES
+from repository.ibkr_api import FEED_MODES, Instrument
 from ui.activity_controls import chart_options, money, panel, quantity_amount
 from ui.broker_source import SOURCE_ERRORS
 from ui.live_market import market_quote_card, quote_details, show_market
@@ -281,6 +281,15 @@ class PretradeDraft:
     values: dict[str, str] = field(default_factory=dict)
     selection: MarketSelection | None = None
     premium_basis: str = "Manual"
+    prices: dict[tuple[str, Instrument | None], dict[str, str]] = field(default_factory=dict)
+
+    def field_values(self, key: str, currency: str) -> dict[str, str]:
+        if key not in ("strike", "premium"):
+            return self.values
+        option = self.selection.option.contract if key == "premium" and self.selection else None
+        if option is not None:
+            currency = option.currency
+        return self.prices.setdefault((currency, option), {})
 
 
 def _decimal_input(field, label, *, optional=False):
@@ -315,7 +324,8 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         fields = {}
 
         def input_field(key, label, props=""):
-            fields[key] = ui.input(label, value=draft.values.get(key, "")).props(f"dense outlined {props}").classes(
+            values = draft.field_values(key, currency)
+            fields[key] = ui.input(label, value=values.get(key, "")).props(f"dense outlined {props}").classes(
                 "w-56 max-w-full"
             )
 
@@ -384,6 +394,7 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
             element.set_visibility(has_contract)
         fields["quantity"].set_visibility(not selected or selected.option.contract.right == "P")
         fields["premium"].set_visibility(draft.premium_basis == "Manual")
+        fields["premium"].set_enabled(not selected or selected.option.contract.currency == currency)
 
         options = {"Manual": "Manual premium"}
         for side, tick in (("Bid", bid), ("Ask", ask)):
@@ -430,13 +441,15 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         invalidate_result()
         market_status.set_text("")
         if not select_currency(selected.option.contract.currency):
+            fields["premium"].set_value(draft.field_values("premium", currency).get("premium", ""))
             refresh_view()
 
-    def reset_contract():
+    def reset_contract(message=""):
         draft.selection = None
         draft.premium_basis = "Manual"
         invalidate_result()
-        market_status.set_text("")
+        market_status.set_text(message)
+        fields["premium"].set_value(draft.field_values("premium", currency).get("premium", ""))
         refresh_view()
 
     async def refresh_quote():
@@ -450,10 +463,18 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
             if not still_current() or selected is not draft.selection:
                 return
             market_status.set_text(response.message or response.status)
-            received = MarketSelection.from_batch(response, selected.option.contract.con_id, selected.requested_mode)
+            if not response.quotes:
+                return
+            different_contract = "IBKR returned different contract terms. The selected contract was cleared. Choose it again."
+            try:
+                received = MarketSelection.from_batch(response, selected.option.contract.con_id, selected.requested_mode)
+            except ValueError:
+                reset_contract(different_contract)
+                return
             if (received.option.contract != selected.option.contract
                     or received.underlying.contract.con_id != selected.underlying.contract.con_id):
-                raise ValueError("IBKR returned different contract terms. Choose the contract again.")
+                reset_contract(different_contract)
+                return
             draft.selection = received
             invalidate_result()
             refresh_view()
@@ -465,8 +486,9 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
                 refresh.enable()
 
     def edited(key, value):
-        if draft.values.get(key, "") != (value or ""):
-            draft.values[key] = value or ""
+        values = draft.field_values(key, currency)
+        if values.get(key, "") != (value or ""):
+            values[key] = value or ""
             invalidate_result()
 
     def choose_premium(event):
@@ -546,7 +568,7 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
                 set_observer_identity(identity.conid)
 
     pick.on_click(lambda: show_market(on_select=choose_contract))
-    clear.on_click(reset_contract)
+    clear.on_click(lambda: reset_contract())
     refresh.on_click(refresh_quote)
     premium_basis.on_value_change(choose_premium)
     button.on_click(submit)

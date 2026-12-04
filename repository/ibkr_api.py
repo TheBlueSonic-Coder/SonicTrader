@@ -27,6 +27,7 @@ COMPARISON_QUALIFICATION_SECONDS = 7
 DISCOVERY_CACHE_SECONDS = 120
 DISCOVERY_CACHE_ENTRIES = 16
 DISCOVERY_SERIES_LIMIT = 1024
+MARKET_DATA_DENIALS = frozenset({354, 10089, 10168, 10186, 10197})
 GREEK_TICKS = {10: 'Bid', 11: 'Ask', 12: 'Last', 13: 'Model',
                80: 'Bid', 81: 'Ask', 82: 'Last', 83: 'Model'}
 
@@ -155,6 +156,8 @@ class Quote:
         self.values[label, source] = MarketValue(value, utcnow(), monotonic(), self.generation, delayed)
 
     def current_value(self, label, source, now):
+        if self.error_code in MARKET_DATA_DENIALS:
+            return None
         obs = self.values.get((label, source))
         if obs is None or obs.value is None or obs.stale(self.generation, now):
             return None
@@ -173,6 +176,22 @@ class _Callbacks:
 
     def __getattr__(self, name):
         return getattr(self.wrapper, name)
+
+    def contractDetails(self, req, details):
+        if req in self.wrapper._futures:
+            self.wrapper.contractDetails(req, details)
+
+    bondContractDetails = contractDetails
+
+    def securityDefinitionOptionParameter(self, req, *args):
+        if req in self.wrapper._futures:
+            self.wrapper.securityDefinitionOptionParameter(req, *args)
+
+    def _quote_for_receipt(self, req):
+        quote = self.adapter.streams.get(req)
+        if quote and self.adapter.market_available and quote.error_code not in MARKET_DATA_DENIALS:
+            return quote
+        return None
 
     def accountSummary(self, req, account, tag, value, currency):
         if req == self.adapter.summary_id and (tag in BALANCE_LABELS or tag in LEDGER_LABELS):
@@ -199,8 +218,8 @@ class _Callbacks:
         if req not in self.wrapper.reqId2Ticker:
             return
         self.wrapper.priceSizeTick(req, tick, price, size)
-        quote = self.adapter.streams.get(req)
-        if quote and tick in PRICE_TICKS and self.adapter.market_available:
+        quote = self._quote_for_receipt(req)
+        if quote and tick in PRICE_TICKS:
             name = PRICE_TICKS[tick]
             value = number(price)
             size = number(size)
@@ -215,8 +234,8 @@ class _Callbacks:
         if req not in self.wrapper.reqId2Ticker:
             return
         self.wrapper.tickSize(req, tick, size)
-        quote = self.adapter.streams.get(req)
-        if quote and tick in SIZE_TICKS and self.adapter.market_available:
+        quote = self._quote_for_receipt(req)
+        if quote and tick in SIZE_TICKS:
             name, value = SIZE_TICKS[tick], number(size)
             value = value if value is not None and value >= 0 else None
             quote.record(f'{name} size', '', value, delayed=tick >= 69)
@@ -225,8 +244,8 @@ class _Callbacks:
 
     def tickString(self, req, tick, value):
         self.wrapper.tickString(req, tick, value)
-        quote = self.adapter.streams.get(req)
-        if quote and tick in (45, 88) and self.adapter.market_available:
+        quote = self._quote_for_receipt(req)
+        if quote and tick in (45, 88):
             try:
                 quote.last_trade_time = datetime.fromtimestamp(int(value), timezone.utc)
                 quote.delayed_trade_time = tick == 88
@@ -235,8 +254,8 @@ class _Callbacks:
 
     def tickOptionComputation(self, req, tick, attrib, iv, delta, opt, dividend, gamma, vega, theta, under):
         self.wrapper.tickOptionComputation(req, tick, attrib, iv, delta, opt, dividend, gamma, vega, theta, under)
-        quote = self.adapter.streams.get(req)
-        if quote and tick in GREEK_TICKS and self.adapter.market_available:
+        quote = self._quote_for_receipt(req)
+        if quote and tick in GREEK_TICKS:
             source = GREEK_TICKS[tick]
             for label, raw in (('Underlying price', under), ('Delta', delta), ('Implied volatility', iv)):
                 value = number(raw)
@@ -275,8 +294,12 @@ class IBKRAdapter:
 
     def _error(self, req, code, message, contract):
         if quote := self.streams.get(req):
+            if quote.error_code in MARKET_DATA_DENIALS:
+                return
             quote.error_code = code
             quote.message = f'IBKR {code} · {message}'
+            if code in MARKET_DATA_DENIALS:
+                quote.invalidate()
         elif not (code == 200 and contract is not None and contract.secType == 'OPT' and not contract.conId):
             self.on_notice(code, message)
 
@@ -303,8 +326,28 @@ class IBKRAdapter:
         if not (self.book.positions_complete and self.book.summary_complete):
             raise RuntimeError('IBKR did not complete the initial positions and account summary.')
 
+    async def _metadata_request(self, method, *args, contract=None):
+        client, wrapper = self._ib.client, self._ib.wrapper
+        request_id = client.getReqId()
+        completion = wrapper.startReq(request_id, contract)
+        try:
+            getattr(client, method)(request_id, *args)
+            return await completion
+        finally:
+            # The pinned wrapper retains accumulators after cancellation and explicit results.
+            if not completion.done():
+                completion.cancel()
+            wrapper._endReq(request_id)
+            wrapper._results.pop(request_id, None)
+
+    def _contract_details(self, contract):
+        return self._metadata_request('reqContractDetails', contract, contract=contract)
+
+    def _option_chains(self, stock):
+        return self._metadata_request('reqSecDefOptParams', stock.symbol, '', stock.secType, stock.conId)
+
     async def _contract_by_id(self, con_id, kind):
-        rows = await self._ib.reqContractDetailsAsync(self._contract(conId=con_id, exchange='SMART'))
+        rows = await self._contract_details(self._contract(conId=con_id, exchange='SMART'))
         matches = [row for row in rows if row.contract.conId == con_id and row.contract.secType == kind]
         if len(matches) != 1:
             raise ValueError(f'Expected one {kind} contract for conId {con_id}. Check the IBKR contract ID.')
@@ -315,9 +358,8 @@ class IBKRAdapter:
         if wait > 0:
             await asyncio.sleep(wait)
         self._next_symbol_search = monotonic() + 1.1
-        matches = await self._ib.reqMatchingSymbolsAsync(symbol)
-        if matches is None:
-            raise TimeoutError
+        async with asyncio.timeout(4):
+            matches = await self._metadata_request('reqMatchingSymbols', symbol)
         choices = {}
         for sample in matches:
             contract = sample.contract
@@ -349,7 +391,7 @@ class IBKRAdapter:
         if cached is not None:
             return cached
         stock = (await self._contract_by_id(underlying_id, 'STK')).contract
-        chains = await self._ib.reqSecDefOptParamsAsync(stock.symbol, '', stock.secType, stock.conId)
+        chains = await self._option_chains(stock)
         classes_by_day = {}
         for chain in chains:
             if (chain.exchange != 'SMART' or str(chain.underlyingConId) != str(stock.conId)
@@ -381,7 +423,7 @@ class IBKRAdapter:
                                      lastTradeDateOrContractMonth=expiry_code, right=right, multiplier='100',
                                      tradingClass=trading_class)
             try:
-                rows = await self._ib.reqContractDetailsAsync(request)
+                rows = await self._contract_details(request)
             except Exception as exc:
                 if getattr(exc, 'code', None) != 200:
                     raise
@@ -432,7 +474,7 @@ class IBKRAdapter:
             return (*pair, *self._nearby_contracts(cached, anchor.strike)), ''
         try:
             async with asyncio.timeout(5):
-                chains = await self._ib.reqSecDefOptParamsAsync(stock.symbol, '', stock.secType, stock.conId)
+                chains = await self._option_chains(stock)
         except Exception:
             return pair, 'IBKR option-series lookup did not complete. Showing the anchor contract.'
         matching = [chain for chain in chains
@@ -493,7 +535,7 @@ class IBKRAdapter:
                                    lastTradeDateOrContractMonth=expiry, right=anchor.right, strike=strike,
                                    multiplier=anchor.multiplier, tradingClass=anchor.tradingClass)
         try:
-            rows = await self._ib.reqContractDetailsAsync(requested)
+            rows = await self._contract_details(requested)
         except Exception:
             return None
         matches = [row.contract for row in rows if row.contract.conId != anchor.conId

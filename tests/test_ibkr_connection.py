@@ -416,13 +416,13 @@ def _comparison_adapter(strikes):
         assert option_id == 2
         return stock, anchor
 
-    async def chains(symbol, exchange, sec_type, con_id):
-        assert (symbol, exchange, sec_type, con_id) == ('TEST', '', 'STK', 1)
+    async def chains(underlying):
+        assert underlying is stock
         return [SimpleNamespace(exchange='SMART', underlyingConId='1', tradingClass='TEST',
                                 multiplier='100', expirations=['20991215'], strikes=strikes)]
 
     adapter.resolve = resolve
-    adapter._ib = SimpleNamespace(reqSecDefOptParamsAsync=chains)
+    adapter._option_chains = chains
     return adapter
 
 
@@ -490,8 +490,8 @@ def test_discovery_keeps_only_exact_unambiguous_contracts_and_reuses_verified_se
             return SimpleNamespace(exchange=exchange, underlyingConId=underlying_id, tradingClass=trading_class,
                                    multiplier=multiplier, expirations=expirations, strikes={110, 120})
 
-        async def chains(*args):
-            assert args == ('TEST', '', 'STK', 1)
+        async def chains(underlying):
+            assert underlying is stock
             requests.append(('chains',))
             return [
                 series('SMART', '1', 'TEST', '100', ['20991375', '20991215', '20001215']),
@@ -530,8 +530,13 @@ def test_discovery_keeps_only_exact_unambiguous_contracts_and_reuses_verified_se
                 option(112, 19), option(112, 20),
             ]
 
-        adapter._ib = SimpleNamespace(reqMatchingSymbolsAsync=symbols, reqContractDetailsAsync=details,
-                                      reqSecDefOptParamsAsync=chains)
+        async def request(method, value):
+            assert method == 'reqMatchingSymbols'
+            return await symbols(value)
+
+        adapter._metadata_request = request
+        adapter._contract_details = details
+        adapter._option_chains = chains
         assert await adapter.search_underlyings('TEST') == (UnderlyingChoice(1, 'TEST', 'USD', 'PRIMARY', 'Test stock'),)
         assert await adapter.option_expirations(1) == (expiry,)
         strikes = await adapter.option_strikes(1, expiry, 'P')
@@ -624,3 +629,56 @@ def test_price_and_size_ticks_ignore_cancelled_requests_and_keep_active_tickers(
     assert forwarded == [('price', 7), ('size', 7), ('price', 8), ('size', 8)]
     assert quote.values['Bid', ''].value == Decimal('1.25')
     assert quote.values['Bid size', ''].value == 2
+
+
+@pytest.mark.parametrize("code", [354, 10089, 10168, 10186, 10197])
+def test_hard_market_denial_retires_previous_and_inflight_ticks(code):
+    quote = Quote(Instrument.read(contract()), mode=1)
+    adapter = object.__new__(IBKRAdapter)
+    adapter.streams = {7: quote}
+    adapter.market_available = True
+    wrapper = SimpleNamespace(reqId2Ticker={7: object()}, priceSizeTick=lambda *args: None)
+    callbacks = _Callbacks(adapter, wrapper)
+
+    callbacks.priceSizeTick(7, 1, 1.25, 4)
+    original = quote.current_value("Bid", "", monotonic())
+    assert original.value == Decimal("1.25")
+    adapter._error(7, 10090, "Partial data", None)
+    assert quote.current_value("Bid", "", monotonic()) is original
+
+    adapter._error(7, code, "Market data unavailable", None)
+    callbacks.priceSizeTick(7, 1, 1.50, 4)
+    adapter._error(7, 10090, "Late partial-data message", None)
+    assert quote.error_code == code
+    assert original.stale(quote.generation, monotonic())
+    assert quote.values["Bid", ""] is original
+    assert quote.current_value("Bid", "", monotonic()) is None
+
+
+def test_settings_market_test_does_not_subscribe_after_outage_during_qualification():
+    async def scenario():
+        session = BrokerConnection(Fake, quote_seconds=0)
+        await session.connect(BrokerEndpoint())
+        adapter = session._adapter
+        started = asyncio.Event()
+        ready = asyncio.Event()
+
+        async def resolve(option_id):
+            started.set()
+            await ready.wait()
+            return adapter.pair
+
+        adapter.resolve = resolve
+        pending = asyncio.create_task(session.test_market(2))
+        try:
+            await started.wait()
+            adapter.notice(2103, "Market data farm disconnected: TEST")
+            ready.set()
+            await pending
+            assert not session.can_test
+            assert adapter.subscriptions == 0
+            assert session.test_status == "Test interrupted"
+        finally:
+            await session.shutdown()
+
+    asyncio.run(scenario())

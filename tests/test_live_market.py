@@ -246,3 +246,26 @@ def test_unusable_receipts_are_never_reused_as_risk_premium(defect):
     selection = MarketSelection(option, _stock(), 1)
     generation = 2 if defect == "session changed" else 1
     assert market_premium(selection, "Ask", now=NOW, generation=generation) is None
+
+
+def test_manual_risk_prices_keep_their_original_currency_and_contract():
+    from ui.risk_exposure import PretradeDraft
+
+    draft = PretradeDraft()
+    draft.field_values("strike", "USD")["strike"] = "51"
+    draft.field_values("premium", "USD")["premium"] = ".40"
+    assert "premium" not in draft.field_values("premium", "CAD")
+    assert "strike" not in draft.field_values("strike", "CAD")
+
+    stock = _stock()
+    first = MarketSelection(_put(underlying_id=100), stock, 1)
+    other = MarketSelection(_put(underlying_id=100, con_id=501, strike="51"), stock, 1)
+    draft.selection = first
+    assert "premium" not in draft.field_values("premium", "USD")
+    draft.field_values("premium", "USD")["premium"] = ".82"
+    draft.selection = other
+    assert "premium" not in draft.field_values("premium", "USD")
+    draft.selection = first
+    assert draft.field_values("premium", "USD")["premium"] == ".82"
+    draft.selection = None
+    assert draft.field_values("premium", "USD")["premium"] == ".40"

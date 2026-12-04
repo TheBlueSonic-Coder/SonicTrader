@@ -403,7 +403,7 @@ class BrokerConnection:
         try:
             async with asyncio.timeout(12):
                 pair = await adapter.resolve(option_id)
-            if not self._upstream or generation != self._generation:
+            if not self._upstream or self._farms_down or generation != self._generation:
                 self.test_status = 'Test interrupted'
                 return
             self.quotes = self._market_quotes(pair)

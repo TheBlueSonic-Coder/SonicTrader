@@ -241,7 +241,7 @@ def candidate_summary(quote: Quote, now: float, *, underlying: Quote | None = No
             or not _equity_series(quote, underlying)):
         return CandidateSummary(*fields, status="Standard 100-share equity option terms required for cash scenarios.")
     if quote.mode not in (1, 3):
-        return CandidateSummary(*fields, status="Cash scenarios require a confirmed live or delayed streaming feed.")
+        return CandidateSummary(*fields, status="Quote-based scenarios require a confirmed live or delayed streaming feed.")
     if bid is not None and ask is not None and ask < bid:
         return CandidateSummary(*fields, status="Crossed bid and ask. Cash scenarios are unavailable.")
     if bid is None:
