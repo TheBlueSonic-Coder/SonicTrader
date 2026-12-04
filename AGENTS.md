@@ -17,6 +17,26 @@ Python desktop/web application built with NiceGUI, structured with clear separat
 - data/application.sqlite: Read-only reference snapshot. Never write to, migrate, delete, or alter this file. Open it in read-only mode (file:data/application.sqlite?mode=ro with uri=True)
 - data/sonictrade.sqlite: Read/write user database. All inserts, updates, deletes, and user migrations belong here.
 
+## Live Broker Safety Policy
+
+The operational SonicTrade installation may connect to the investor's live IBKR account for strictly read-only portfolio and market-data access.
+
+Development agents must:
+
+- Never connect to the investor's live IBKR session without separate, explicit authorisation.
+- Use simulated broker fixtures for automated regression testing.
+- Use paper Gateway only for authorised real-world broker integration tests.
+- Verify account environment before performing broker integration tests.
+- Never inherit live connection settings from the operational investor installation.
+- Never submit, modify or cancel broker orders.
+- Never disable IBKR's Read-Only API setting.
+- Never restart or interrupt the operational live Gateway session.
+- Stop broker integration testing if the account environment cannot be established.
+
+Development previews must default to disconnected or simulated mode.
+
+Live account verification must be a separate, explicitly authorised acceptance activity performed after development and regression testing.
+
 ## Commands & Verification
 - Run all tests: pytest
 - Run targeted tests: pytest tests/test_<module>.py
