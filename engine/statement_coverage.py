@@ -1,10 +1,12 @@
 """Assess account history from verified broker statement intervals."""
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 from engine.broker_activity import broker_day
-from repository.sonictax_snapshot import Statement, StatementRef
+from engine.execution import event_day
+from repository.sonictax_snapshot import History, Statement, StatementRef
 
 
 _DAY = timedelta(days=1)
@@ -54,6 +56,17 @@ class Coverage:
     gaps: tuple[WeekendGap, ...] = ()
     evidence: tuple[StatementRef, ...] = ()
     limitation: str = ""
+    closed: date | None = None
+
+    def closed_before(self, day: date) -> bool:
+        return self.closed is not None and self.closed < day
+
+    def covers_period(self, period: DateRange, as_of: date) -> bool:
+        if period.start is not None and self.closed_before(period.start):
+            return True
+        end = period.end or as_of
+        required_through = min(end, self.closed) if self.closed is not None else end
+        return self.through is not None and self.through >= required_through
 
     def gaps_for(self, closing_day: date) -> tuple[WeekendGap, ...]:
         return tuple(
@@ -111,3 +124,38 @@ def assess_coverage(
     elif covered < through:
         limitation = f"Verified statement coverage ends on {covered.isoformat()}."
     return Coverage(opened, covered, tuple(gaps), evidence, limitation)
+
+
+def verified_account_closures(history: History) -> dict[int, date]:
+    """Resolve explicit closure dates against the full source, independent of a replay cutoff."""
+    transactions, statements = history
+    dates = defaultdict(set)
+    for statement in statements:
+        if statement.closed.strip():
+            dates[statement.account_id].add(broker_day(statement.closed))
+    closures = {account: next(iter(days)) for account, days in dates.items() if len(days) == 1 and None not in days}
+    if not closures:
+        return {}
+
+    for statement in statements:
+        account = statement.account_id
+        if (closed := closures.get(account)) is None:
+            continue
+        opened = broker_day(statement.opened)
+        if (opened is not None and opened > closed) or any(
+            (day := broker_day(row.attributes.get("date"))) is None or day > closed for row in statement.transfers
+        ):
+            del closures[account]
+    for transaction in transactions:
+        account = transaction.account_id
+        if (closed := closures.get(account)) is not None and any(
+            (day := event_day(transaction.kind, version.attributes)) is None or day > closed
+            for version in transaction.versions
+        ):
+            del closures[account]
+    return closures
+
+
+def with_account_closures(coverage: dict[int, Coverage], closures: dict[int, date]) -> dict[int, Coverage]:
+    return {account: replace(item, closed=closures[account]) if account in closures else item
+            for account, item in coverage.items()}

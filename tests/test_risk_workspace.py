@@ -1,10 +1,15 @@
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from engine.risk_workspace import RiskWorkspace
+from engine.statement_coverage import DateRange, verified_account_closures
 from repository.sonictax_snapshot import read_history
+from test_equity_movements import _confirm, _legs
 from test_options_pnl import option
-from test_realised_pnl import database, statement
+from test_realised_pnl import FRIDAY, MONDAY, NEXT_FRIDAY, NEXT_MONDAY, THURSDAY, database, day, statement, trade
 
 
 def test_all_risk_views_share_dated_inputs_without_changing_existing_evidence(database, tmp_path):
@@ -59,3 +64,98 @@ def test_all_risk_views_share_dated_inputs_without_changing_existing_evidence(da
     earlier_overview = workspace.overview(earlier_day, "USD", earlier_day)
     assert earlier_overview.performance.tail.as_of == earlier_day
     assert earlier_overview.performance.tail.open_count == 0 < overview.performance.tail.open_count
+
+
+def test_closed_accounts_leave_current_risk_scope_and_keep_transfer_and_research_history(database, tmp_path):
+    outgoing, incoming = _legs(quantity="100")
+    statement(database, end=FRIDAY, account="DONOR", closed=FRIDAY, transfers=[outgoing], trades=[
+        option("legacy-put", MONDAY, "-1", "2", put_call="P", expiry=FRIDAY, ibOrderID="legacy",
+               commission="0", underlyingSymbol="DEMO100"),
+        option("assignment", "2026-01-06", "1", "0", put_call="P", expiry=FRIDAY, event="Assignment",
+               positionActionID="delivery", commission="0"),
+        trade("delivered", "2026-01-06", "100", "10", transactionType="BookTrade", notes="A",
+              positionActionID="delivery", commission="0"),
+    ])
+    statement(database, end=THURSDAY, account="EMPTY-CLOSED", closed=THURSDAY)
+    statement(database, account="RECEIVER", transfers=[incoming], trades=[
+        trade("sale", NEXT_MONDAY, "-20", "15", commission="0"),
+        option("february", NEXT_MONDAY, "-2", "1", conid="501", put_call="P", strike="30",
+               expiry="2026-02-20", ibOrderID="february", underlyingSymbol="DEMO100"),
+        option("march", NEXT_MONDAY, "-1", "2", conid="502", put_call="P", strike="40",
+               expiry="2026-03-20", ibOrderID="march", underlyingSymbol="DEMO100"),
+    ])
+    ownership = tmp_path / "user.sqlite"
+    _confirm(ownership)
+    before = database.read_bytes()
+    history = read_history(database)
+    accounts = {period.broker_account: period.account_id for period in history[1]}
+    donor, receiver = accounts["DONOR"], accounts["RECEIVER"]
+    assert verified_account_closures(history) == {donor: day(FRIDAY), accounts["EMPTY-CLOSED"]: day(THURSDAY)}
+    workspace = RiskWorkspace(history=history, ownership_path=ownership)
+    cutoff = day(NEXT_FRIDAY)
+
+    exposure = workspace.expiry(cutoff, "USD")
+    assert not exposure.partial and exposure.total == 10_000
+    assert {item.account_id: item.status for item in exposure.coverage} == {
+        donor: "Closed", accounts["EMPTY-CLOSED"]: "Closed", receiver: "Verified",
+    }
+    assert [(bucket.total, bucket.share) for bucket in exposure.buckets] == [(6000, Decimal(".6")), (4000, Decimal(".4"))]
+    assert not workspace.expiry(cutoff, "GBP").partial and workspace.expiry(cutoff, "GBP").total == 0
+    at_closure = {item.account_id: item for item in workspace.expiry(day(FRIDAY), "USD").coverage}
+    assert at_closure[donor].status == "Verified" and at_closure[donor].through == day(FRIDAY)
+
+    review, holdings, _ = workspace.pretrade(cutoff, "USD", "DEMO100", date(2026, 2, 27), Decimal("35"), 1, None)
+    assert review.portfolio.status == review.expiry.status == "Verified"
+    assert (review.portfolio.before, review.portfolio.after, review.expiry.before) == (10_000, 13_500, 0)
+    assert holdings.status == "Verified" and (holdings.long_shares, holdings.assigned_shares, holdings.stock_cost) == (80, 80, 800)
+    lot, = holdings.current.lots
+    assert (lot.acquisition_account_id, lot.acquired, lot.origin) == (donor, day("2026-01-06"), "Put assignment")
+    assert all(item.current.long_shares == 0 for item in holdings.accounts if item.status == "Closed")
+
+    split = day("2026-01-11")
+    baseline_history = (history[0], tuple(replace(period, closed="") for period in history[1]))
+    baseline = RiskWorkspace(history=baseline_history, ownership_path=ownership).overview(cutoff, "USD", split)
+    overview = workspace.overview(cutoff, "USD", split)
+    assert overview.performance.tail.net_pnl == baseline.performance.tail.net_pnl == 200
+    assert overview.performance.tail.completed == baseline.performance.tail.completed == 1
+    assert overview.performance.severity == baseline.performance.severity
+    assert overview.performance.episodes == baseline.performance.episodes
+    assert baseline.performance.tail.partial and not overview.performance.tail.partial
+    assert overview.overlap == baseline.overlap and overview.credit == baseline.credit
+    assert overview.assignments.assigned_orders == 1
+    assert overview.assignments.lineages == baseline.assignments.lineages
+    assert database.read_bytes() == before
+
+
+def test_history_still_requires_statement_coverage_through_verified_closure(database, tmp_path):
+    statement(database, end=THURSDAY, account="OLD", closed=FRIDAY,
+              trades=[trade("old", MONDAY, "1", "10")])
+    statement(database, account="CURRENT")
+    workspace = RiskWorkspace(history=read_history(database), ownership_path=tmp_path / "user.sqlite")
+    cutoff = day(NEXT_FRIDAY)
+    assert not workspace.expiry(cutoff, "USD").partial
+    assert workspace.overview(cutoff, "USD", day(NEXT_MONDAY)).performance.tail.partial
+    coverage = next(item for item in workspace._insights(as_of=cutoff).coverage.values() if item.closed)
+    assert coverage.through == day(THURSDAY)
+    assert not coverage.covers_period(DateRange(end=cutoff), cutoff)
+    assert coverage.covers_period(DateRange(start=day(NEXT_MONDAY), end=cutoff), cutoff)
+
+
+@pytest.mark.parametrize("contradiction", ["missing", "conflicting date", "malformed date", "later trade", "later transfer"])
+def test_unverified_closure_keeps_original_coverage_requirements(database, tmp_path, contradiction):
+    statement(database, end=FRIDAY, closed="" if contradiction == "missing" else FRIDAY,
+              trades=[trade("opening", MONDAY, "1", "10")])
+    if contradiction in ("conflicting date", "malformed date"):
+        statement(database, end=FRIDAY, closed=THURSDAY if contradiction == "conflicting date" else "invalid")
+    if contradiction == "later trade":
+        statement(database, start=NEXT_FRIDAY, trades=[trade("later", NEXT_FRIDAY, "1", "1")])
+    if contradiction == "later transfer":
+        outgoing, _ = _legs(when=NEXT_FRIDAY)
+        statement(database, start=NEXT_FRIDAY, transfers=[outgoing])
+    history = read_history(database)
+    assert verified_account_closures(history) == {}
+    workspace = RiskWorkspace(history=history, ownership_path=tmp_path / "user.sqlite")
+    cutoff = day(NEXT_MONDAY)
+    exposure = workspace.expiry(cutoff, "USD")
+    assert exposure.partial and exposure.coverage[0].status == "Unavailable"
+    assert workspace.overview(cutoff, "USD", day(THURSDAY)).performance.tail.partial

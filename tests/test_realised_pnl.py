@@ -67,12 +67,14 @@ def database(tmp_path):
     return path
 
 
-def statement(path, start=MONDAY, end=NEXT_FRIDAY, *, account="EXAMPLE", opened=MONDAY,
+def statement(path, start=MONDAY, end=NEXT_FRIDAY, *, account="EXAMPLE", opened=MONDAY, closed=None,
               trades=(), cash=(), actions=(), transfers=(), omit_transfers=False, funds=(), base_currency=""):
     root = ET.Element("FlexQueryResponse", type="AF")
     wrapper = ET.SubElement(root, "FlexStatements", count="1")
     root_statement = ET.SubElement(wrapper, "FlexStatement", accountId=account, fromDate=start, toDate=end)
-    ET.SubElement(root_statement, "AccountInformation", accountId=account, dateOpened=opened, currency=base_currency)
+    lifecycle = {} if closed is None else {"dateClosed": closed}
+    ET.SubElement(root_statement, "AccountInformation", accountId=account, dateOpened=opened, currency=base_currency,
+                  **lifecycle)
     if funds:
         section = ET.SubElement(root_statement, "StmtFunds")
         for attrs in funds:

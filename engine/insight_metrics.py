@@ -252,7 +252,7 @@ class InsightReport:
     @property
     def partial(self):
         return bool(self.diagnostics) or any(r.issues for r in self.observations) or any(
-            c.through is None or c.through < (self.filters.period.end or self.as_of) for c in self.coverage.values())
+            not c.covers_period(self.filters.period, self.as_of) for c in self.coverage.values())
 
     @property
     def booked_metric(self):

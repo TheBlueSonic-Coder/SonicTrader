@@ -1,7 +1,7 @@
 """Source-dated equity lots for an exact underlying in the pre-trade review."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -10,13 +10,13 @@ from typing import Literal
 
 from engine.equity_holdings import EquityHoldings, project_equity_holdings
 from engine.execution import EXECUTION_CONTEXT, broker_conid, per_share
-from engine.statement_coverage import Coverage
+from engine.statement_coverage import Coverage, verified_account_closures, with_account_closures
 from engine.strategies import project_performance_history, underlying_identity
 from repository.sonictax_snapshot import History
 from repository.transfer_ownership import load_ownership
 
 
-AccountStatus = Literal["Verified", "Before opening", "Stale", "Partial", "Unavailable"]
+AccountStatus = Literal["Verified", "Before opening", "Closed", "Stale", "Partial", "Unavailable"]
 HoldingsStatus = Literal["Verified", "Stale", "Partial", "Unavailable"]
 
 
@@ -73,6 +73,7 @@ class PretradeHoldingAccount:
     other_currencies: tuple[str, ...]
     current: PretradeHoldingSnapshot | None = None
     last_observed: PretradeHoldingSnapshot | None = None
+    closed: date | None = None
 
     @property
     def long_shares(self) -> Fraction | None:
@@ -128,12 +129,15 @@ class PretradeHoldingsSource:
     holdings: EquityHoldings
 
 
-def load_pretrade_holdings(*, history: History, ownership_path: Path, as_of: date) -> PretradeHoldingsSource:
+def load_pretrade_holdings(
+    *, history: History, ownership_path: Path, as_of: date, closed_accounts: dict[int, date] | None = None,
+) -> PretradeHoldingsSource:
     """Project official open FIFO lots using the local ownership decisions."""
     transactions, statements = history
     options, equity = project_performance_history(transactions, statements, load_ownership(ownership_path), as_of)
     holdings = project_equity_holdings(equity, underlying_identity(options, equity), as_of, None)
-    return PretradeHoldingsSource(as_of, holdings)
+    closures = verified_account_closures(history) if closed_accounts is None else closed_accounts
+    return PretradeHoldingsSource(as_of, replace(holdings, coverage=with_account_closures(holdings.coverage, closures)))
 
 
 def _currency_breakdown(currency: str, lots: list[PretradeHoldingLot]) -> PretradeHoldingCurrency:
@@ -170,8 +174,6 @@ def _holding_account(
 ) -> PretradeHoldingAccount:
     holdings, day = source.holdings, source.as_of
     root = holdings.identity(account, underlying)
-    scope = tuple(row for row in holdings.balances if row.account == account and row.underlying == root)
-    other = tuple(sorted({row.currency for row in scope if row.currency != currency}))
     coverage = holdings.coverage.get(account, Coverage(None, None))
     through = coverage.through
     if coverage.opened is not None and day < coverage.opened:
@@ -179,6 +181,13 @@ def _holding_account(
             account, root, "Before opening", None, "The account had not opened on the selected date.", (),
             current=_snapshot(day, currency, ()),
         )
+    if coverage.closed_before(day):
+        return PretradeHoldingAccount(
+            account, root, "Closed", through, "IBKR reported the account closed before this cutoff.", (),
+            current=_snapshot(day, currency, ()), closed=coverage.closed,
+        )
+    scope = tuple(row for row in holdings.balances if row.account == account and row.underlying == root)
+    other = tuple(sorted({row.currency for row in scope if row.currency != currency}))
     if through is None:
         return PretradeHoldingAccount(
             account, root, "Unavailable", None,

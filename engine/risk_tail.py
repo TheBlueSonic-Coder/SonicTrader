@@ -19,6 +19,7 @@ TAIL_SCOPES = ("Written puts", "Written calls", "All option orders")
 class TailCoverage:
     opened: date | None
     through: date | None
+    closed: date | None = None
 
 
 @dataclass(frozen=True)
@@ -141,7 +142,9 @@ def summarize_tail(report: InsightReport) -> TailAudit:
             incomplete_count=sum(row.status == "Incomplete" for row in report.observations),
             diagnostic_count=len(report.diagnostics),
             partial=report.partial,
-            coverage=tuple(TailCoverage(value.opened, value.through) for value in report.coverage.values()),
+            coverage=tuple(TailCoverage(value.opened, value.through,
+                                        value.closed if value.closed_before(report.as_of) else None)
+                           for value in report.coverage.values()),
             net_pnl=cumulative if rows else None,
             median_win=median_win,
             worst_loss=worst_loss,

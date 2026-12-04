@@ -61,7 +61,7 @@ def _coverage(coverage, excluded, unknown):
     with ui.expansion("Account coverage and exclusions").classes("w-full"):
         ui.label(f"{excluded} unsupported positions · {unknown} unresolved positions or evidence records").classes("st-muted")
         for index, item in enumerate(coverage, 1):
-            _metric(f"Account {index} · {item.status}", _day(item.through))
+            _metric(f"Account {index} · {item.status}", _day(item.closed if item.status == "Closed" else item.through))
             if item.reason:
                 ui.label(item.reason).classes("st-muted text-sm")
 
@@ -75,8 +75,9 @@ def show_expiry(report, dark):
                "Verified subtotal" if report.partial and total is not None else "Exposure at the statement cutoff")
         _stats("Largest observed expiry", _share(largest.share) if largest else "Unavailable",
                _day(largest.expiry) if largest else "No qualifying expiry")
-        _stats("Covered accounts", f"{sum(item.eligible for item in report.coverage)} of {len(report.coverage)}",
-               _day(report.as_of))
+        required = sum(item.status != "Closed" for item in report.coverage)
+        covered = sum(item.eligible for item in report.coverage)
+        _stats("Covered accounts", f"{covered} of {required}", _day(report.as_of))
     with panel("Open short puts by expiry").classes("w-full"):
         if not report.buckets:
             label = "Exposure unavailable at this cutoff." if report.total is None or report.partial else "Verified zero qualifying positions."
@@ -204,7 +205,8 @@ def _comparison(review, holdings, identity, dark):
                 ui.label(holdings.reason).classes("st-muted")
             with ui.expansion("Share coverage details").classes("w-full"):
                 for index, item in enumerate(holdings.accounts, 1):
-                    _metric(f"Account {index} · {item.status}", _day(item.through))
+                    _metric(f"Account {index} · {item.status}",
+                            _day(item.closed if item.status == "Closed" else item.through))
                     if item.reason:
                         ui.label(item.reason).classes("st-muted text-sm")
                     stock = item.current or item.last_observed

@@ -77,7 +77,8 @@ def _coverage(report: TailAudit) -> None:
     if report.coverage:
         with ui.expansion("Account coverage").classes("w-full"):
             for index, row in enumerate(report.coverage, 1):
-                _detail(f"Account {index}", f"{_day(row.opened)} to {_day(row.through)}")
+                label = f"Account {index}" if row.closed is None else f"Account {index} · Closed {_day(row.closed)}"
+                _detail(label, f"{_day(row.opened)} to {_day(row.through)}")
 
 
 def show_tail(report: TailAudit, dark: bool) -> None:

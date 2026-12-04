@@ -15,6 +15,8 @@ Overview is the default Risk view. It uses the written-put cohort and the midpoi
 
 ## Evidence boundaries
 
+Risk reads account closure dates from the retained Activity Flex `AccountInformation` records. A consistent `dateClosed` that agrees with the account's opening and dated activity is used after the closure day. Closed accounts are listed separately and do not require later statements for current exposure or share counts. Missing or contradictory dates keep the usual coverage checks. Historical research requires statement coverage through the applicable part of each account's lifetime. The replay retains actual statement dates, executions, and both sides of internal transfers, including the original lot cost and acquisition date.
+
 A proposal is an unsaved manual input. Its premium, strike and expiry are assumptions, and standard strike cash uses 100 shares per contract. The dated scenario reports complete exposure only when supported. A positive partial observation remains a labelled verified subtotal. Unknown exposure and empty incomplete scopes remain unavailable. Gross strike cash excludes premium, offsets, portfolio margin, other commitments and positions outside the supported scope.
 
 Pre-trade existing shares, including verified assignment-origin shares, come from the existing equity analysis and FIFO. Broker symbol aliases are conveniences for choosing an exact underlying identity. Ambiguous or unknown symbols suppress identity-dependent results, and exact share quantities remain separate from native-currency cash.

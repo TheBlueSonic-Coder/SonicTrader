@@ -1,6 +1,6 @@
 """Source-scoped orchestration for the production Risk workspace."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from functools import lru_cache, partial
 
@@ -15,7 +15,7 @@ from engine.risk_performance import RiskIntelligence, risk_intelligence
 from engine.risk_pretrade import PutProposal, review_pretrade
 from engine.risk_pretrade_context import resolve_underlying
 from engine.risk_tail import summarize_tail
-from engine.statement_coverage import DateRange
+from engine.statement_coverage import DateRange, verified_account_closures, with_account_closures
 
 
 @dataclass(frozen=True)
@@ -32,10 +32,17 @@ class RiskWorkspace:
 
     def __init__(self, *, history, ownership_path):
         self.history = history
-        self._insights = lru_cache(maxsize=3)(partial(load_insights, history=history, ownership_path=ownership_path))
+        self._closed_accounts = verified_account_closures(history)
+
+        def load_risk_insights(*, as_of):
+            model = load_insights(history=history, ownership_path=ownership_path, as_of=as_of)
+            return replace(model, coverage=with_account_closures(model.coverage, self._closed_accounts))
+
+        self._insights = lru_cache(maxsize=3)(load_risk_insights)
         self._options = lru_cache(maxsize=3)(partial(load_options_pnl, history=history))
         self._holdings = lru_cache(maxsize=3)(
-            partial(load_pretrade_holdings, history=history, ownership_path=ownership_path)
+            partial(load_pretrade_holdings, history=history, ownership_path=ownership_path,
+                    closed_accounts=self._closed_accounts)
         )
         self._performance = lru_cache(maxsize=6)(self._risk_performance)
         self.expiry = lru_cache(maxsize=8)(self._expiry)
@@ -43,7 +50,8 @@ class RiskWorkspace:
         self.overview = lru_cache(maxsize=4)(self._overview)
 
     def _expiry(self, day: date, currency: str):
-        return expiry_crowding(self._options(as_of=day), as_of=day, currency=currency, statements=self.history[1])
+        return expiry_crowding(self._options(as_of=day), as_of=day, currency=currency, statements=self.history[1],
+                               closed_accounts=self._closed_accounts)
 
     def _risk_performance(self, day, currency, scope):
         return risk_intelligence(self._insights(as_of=day), currency=currency, scope=scope)

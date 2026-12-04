@@ -99,6 +99,7 @@ class Statement:
     funds: tuple[FundsPosting, ...] = ()
     base_currency: str = ""
     broker_account: str = ""
+    closed: str = ""
 
 
 class _FlexTree(ET.TreeBuilder):
@@ -293,6 +294,7 @@ def _read_flex_file(file_id, name, digest, xml, accounts, stored) -> tuple[State
             info.get("dateOpened", "") if info is not None else "", transfers is not None,
             StatementRef(file_id, name, digest, locator), tuple(transfer_rows), tuple(fund_rows),
             info.get("currency", "") if info is not None else "", account,
+            closed=info.get("dateClosed", "") if info is not None else "",
         ))
     if stored:
         raise ValueError("The database contains extra occurrences absent from the XML")

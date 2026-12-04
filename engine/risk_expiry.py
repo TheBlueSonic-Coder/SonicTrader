@@ -11,7 +11,7 @@ from engine.broker_activity import broker_day
 from engine.execution import EXECUTION_CONTEXT, broker_conid
 from engine.option_contracts import Contract, nonstandard_deliverable
 from engine.options_pnl import OptionRow, OptionsPnl
-from engine.statement_coverage import Coverage, assess_coverage
+from engine.statement_coverage import Coverage, assess_coverage, with_account_closures
 from engine.strategy_options import strike_requirement
 from repository.sonictax_snapshot import Statement
 
@@ -21,9 +21,10 @@ class ExpiryCoverage:
     account_id: int
     opened: date | None
     through: date | None
-    status: Literal["Verified", "Before opening", "Unavailable"]
+    status: Literal["Verified", "Before opening", "Closed", "Unavailable"]
     reason: str
     bracketed_weekend: bool
+    closed: date | None = None
 
     @property
     def eligible(self) -> bool:
@@ -81,13 +82,15 @@ def _account_coverage(account: int, coverage: Coverage, as_of: date) -> ExpiryCo
     before_opening = coverage.opened is not None and as_of < coverage.opened
     if before_opening:
         status, reason = "Before opening", "The account had not opened on this date."
+    elif coverage.closed_before(as_of):
+        status, reason = "Closed", "IBKR reported the account closed before this cutoff."
     elif coverage.opened is not None and coverage.through == as_of:
         status, reason = "Verified", ""
     else:
         status, reason = "Unavailable", coverage.limitation or "Statement coverage does not reach this date."
 
     bracketed_weekend = any(gap.start <= as_of <= gap.end for gap in coverage.gaps)
-    return ExpiryCoverage(account, coverage.opened, coverage.through, status, reason, bracketed_weekend)
+    return ExpiryCoverage(account, coverage.opened, coverage.through, status, reason, bracketed_weekend, coverage.closed)
 
 
 def _statement_support(
@@ -167,7 +170,7 @@ def _components(positions: tuple[ExpiryPosition, ...]) -> tuple[ExpiryUnderlying
 
 def expiry_crowding(
     options: OptionsPnl, *, as_of: date, currency: str, account_id: int | None = None,
-    statements: tuple[Statement, ...] = (),
+    statements: tuple[Statement, ...] = (), closed_accounts: dict[int, date] | None = None,
 ) -> ExpiryCrowding:
     """Project end-of-day balances from an option replay bounded to the same date.
 
@@ -177,7 +180,7 @@ def expiry_crowding(
     visible alongside the subtotal for supported balances.
     """
     statement_coverage, statement_unknown = _statement_support(options, statements, as_of, currency)
-    by_account = options.coverage | statement_coverage
+    by_account = with_account_closures(options.coverage | statement_coverage, closed_accounts or {})
     account_ids = set(options.accounts) | set(by_account) if account_id is None else {account_id}
     coverage = tuple(_account_coverage(account, by_account.get(account, Coverage(None, None)), as_of)
                      for account in sorted(account_ids))
@@ -239,7 +242,8 @@ def expiry_crowding(
             ))
 
         positions = tuple(sorted(positions, key=lambda item: (item.expiry, -item.strike_cash, item.account_id, item.conid)))
-        total = sum((item.strike_cash for item in positions), Decimal(0)) if eligible else None
+        has_verified_scope = bool(eligible) or any(entry.status == "Closed" for entry in coverage)
+        total = sum((item.strike_cash for item in positions), Decimal(0)) if has_verified_scope else None
         dated = defaultdict(list)
         for item in positions:
             dated[item.expiry].append(item)
