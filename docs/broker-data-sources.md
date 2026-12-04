@@ -45,3 +45,11 @@ Trades, Cash Transactions, and Corporate Actions must be present even when empty
 - `data/sonictrade.sqlite` holds the active mode, the last selected direct connection path, and ownership confirmations. On each replay, an ownership confirmation applies to its broker account pair and covered date when the active evidence supports the transfer. Source revisions prevent obsolete calculations and actions from carrying across a change.
 
 The Flex parser, canonical import and integrity checks, and broker-schema migrations were ported from the local SonicTax working tree with HEAD `f2f55c00826e56e83f494a1ee713068f9b403ddc`. SonicTrade’s standalone broker store uses schema 3 with its own SQLite application ID. Keep original broker records, investor databases, and SQLite sidecars local.
+
+## Optional read-only IBKR API connection
+
+Open **Settings → IBKR API connection** to view current broker balances and positions or test market data. For the paper IB Gateway, enable socket clients and **Read-Only API**. SonicTrade defaults to `127.0.0.1:4002`. Historical calculations continue to use the selected broker data source.
+
+Enter an unexpired equity option conId and choose the requested feed mode. SonicTrade subscribes to the option and its underlying for 15 seconds and displays the feed mode IBKR delivered and each quote field’s receipt time.
+
+**Milestone 12 closed on 4 December 2026.** The read-only paper connection delivered live bids and asks for both instruments during regular U.S. trading hours. Both subscriptions were cancelled when the test finished.
