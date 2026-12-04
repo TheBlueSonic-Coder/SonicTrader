@@ -637,6 +637,7 @@ def test_hard_market_denial_retires_previous_and_inflight_ticks(code):
     adapter = object.__new__(IBKRAdapter)
     adapter.streams = {7: quote}
     adapter.market_available = True
+    adapter.on_notice = lambda *_: None
     wrapper = SimpleNamespace(reqId2Ticker={7: object()}, priceSizeTick=lambda *args: None)
     callbacks = _Callbacks(adapter, wrapper)
 

@@ -6,18 +6,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from engine.ibkr_connection import MarketBatch
+from engine.ibkr_connection import BrokerConnection, MarketBatch
 from engine.live_market import (
     MarketAnchor, MarketSelection, WheelReference, candidate_summary, inventory_market_anchor,
-    market_premium, option_break_even, position_summary,
+    market_clock, market_premium, option_break_even, position_summary,
     strategy_market_anchor, wheel_gap, wheel_reference,
 )
 from engine.option_contracts import Contract
 from engine.options_pnl import load_options_pnl
+from engine.risk_workspace import RiskWorkspace
 from engine.strategy_holdings import HoldingLot
 from engine.strategy_management import load_management
-from repository.ibkr_api import AccountBook, Instrument, MarketValue, Quote
+from repository.ibkr_api import AccountBook, IBKRAdapter, Instrument, MarketValue, Quote
 from repository.sonictax_snapshot import read_history
+from ui.live_market import _quote_caption
 from test_options_pnl import option
 from test_realised_pnl import FRIDAY, MONDAY, NEXT_FRIDAY, THURSDAY, database, day, statement
 
@@ -269,3 +271,45 @@ def test_manual_risk_prices_keep_their_original_currency_and_contract():
     assert draft.field_values("premium", "USD")["premium"] == ".82"
     draft.selection = None
     assert draft.field_values("premium", "USD")["premium"] == ".40"
+
+
+@pytest.mark.parametrize("request_id", [7, -1])
+def test_competing_session_withdraws_prior_risk_quote_and_keeps_manual_review(database, tmp_path, request_id):
+    prior_stock = _stock()
+    prior_option = _put(underlying_id=100)
+    _obs(prior_option, "Bid", ".80")
+    _obs(prior_option, "Ask", ".90")
+    session = BrokerConnection()
+    session.state = "Connected"
+    selection = MarketSelection(prior_option, prior_stock, session.market_generation)
+    assert market_premium(selection, "Bid", now=NOW, generation=session.market_generation).value == D(".80")
+    assert _quote_caption(prior_option, NOW).startswith("Real-time")
+
+    # The denial can name another request or arrive without a request ID.
+    active_stock = _stock()
+    active_option = _put(con_id=501, strike="52", underlying_id=100)
+    _obs(active_option, "Bid", "1.20")
+    adapter = object.__new__(IBKRAdapter)
+    adapter.streams = {7: active_option, 8: active_stock}
+    adapter.on_notice = lambda code, text: session._notice(session._generation, code, text)
+    session._adapter = adapter
+    session._batch_quotes = (active_stock, active_option)
+    adapter._error(request_id, 10197, "No market data during competing session", None)
+
+    assert session.can_test and session.connection_status == "Connected"
+    assert market_premium(selection, "Bid", now=NOW, generation=session.market_generation) is None
+    stale_now = market_clock(selection, NOW, session.market_generation)
+    assert candidate_summary(prior_option, stale_now, underlying=prior_stock).bid is None
+    assert _quote_caption(prior_option, stale_now).startswith("Stale prices")
+    batch = session._market_batch_result(session._batch_quotes, "", selection.generation)
+    assert batch.status == "Unavailable" and "competing market-data session" in batch.message
+    assert all(quote.current_value("Bid", "", NOW) is None for quote in batch.quotes)
+    assert all(_quote_caption(quote, NOW) == "Prices unavailable · Competing IBKR session" for quote in batch.quotes)
+
+    statement(database, end=FRIDAY, trades=[
+        option("open", MONDAY, "-2", "2", strike="50", put_call="P"),
+    ])
+    workspace = RiskWorkspace(history=read_history(database), ownership_path=tmp_path / "user.sqlite")
+    proposal, _, _ = workspace.pretrade(CUTOFF, "USD", "100", EXPIRY, D("50"), 1, D(".40"), selection)
+    assert proposal.expected_gross_premium == D("40")
+    assert proposal.portfolio.before == D("10000") and proposal.portfolio.after == D("15000")
