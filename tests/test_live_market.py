@@ -19,7 +19,7 @@ from engine.strategy_holdings import HoldingLot
 from engine.strategy_management import load_management
 from repository.ibkr_api import AccountBook, IBKRAdapter, Instrument, MarketValue, Quote
 from repository.sonictax_snapshot import read_history
-from ui.live_market import _quote_caption
+from ui.live_market import _expired_prices, _quote_caption
 from test_options_pnl import option
 from test_realised_pnl import FRIDAY, MONDAY, NEXT_FRIDAY, THURSDAY, database, day, statement
 
@@ -54,6 +54,24 @@ def _obs(quote, label, value, *, age=0, source="", delayed=None):
 def _anchor(**updates):
     base = MarketAnchor(500, "SAMPLE", CONTRACT, "Imported account", CUTOFF, D(2), D("398"))
     return replace(base, **updates)
+
+
+def test_expired_prices_keep_receipts_for_display_only():
+    quote = _put()
+    _obs(quote, "Bid", ".80")
+    _obs(quote, "Ask", ".90")
+
+    assert _expired_prices(quote, NOW + 59.99) == []
+    assert _expired_prices(quote, NOW + 60) == [
+        ("Bid", quote.values["Bid", ""]), ("Ask", quote.values["Ask", ""]),
+    ]
+    assert quote.current_value("Bid", "", NOW + 60) is None
+    assert _expired_prices(quote, float("inf")) == []
+
+    _obs(quote, "Ask", ".90", delayed=True)
+    assert _expired_prices(quote, NOW + 60) == [("Bid", quote.values["Bid", ""])]
+    quote.invalidate()
+    assert _expired_prices(quote, NOW + 60) == []
 
 
 def test_put_comparison_uses_bid_and_gross_strike_cash():

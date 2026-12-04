@@ -373,9 +373,10 @@ def pretrade_form(day, currency, dark, draft, evaluate, still_current, select_cu
         market_signature = None
         if selected:
             markets = (selected.option, selected.underlying)
-            market_signature = tuple(
+            stale_ticks = tuple(
                 tuple(tick.stale(quote.generation, effective) for tick in quote.values.values()) for quote in markets
             )
+            market_signature = (effective == now, stale_ticks)
         bid, ask = current_quote("Bid", now), current_quote("Ask", now)
         state = (selected, market_signature, bid, ask, draft.premium_basis)
         if quote_used is not None and quote_used != current_quote(draft.premium_basis, now):

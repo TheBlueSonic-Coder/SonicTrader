@@ -2,6 +2,7 @@
 
 import asyncio
 from decimal import Decimal
+from math import isfinite
 from time import monotonic
 
 from nicegui import ui
@@ -91,6 +92,18 @@ def _price_pair(candidate):
     return f"{quantity_amount(candidate.bid)} / {quantity_amount(candidate.ask)}"
 
 
+def _expired_prices(quote, now):
+    if not isfinite(now) or _quote_state(quote, now) != "Stale prices":
+        return []
+    prices = []
+    for side in ("Bid", "Ask"):
+        tick = quote.values.get((side, ""))
+        # Check that this receipt matched the feed and quote generation when it arrived.
+        if tick is not None and quote.current_value(side, "", tick.tick_time) is not None:
+            prices.append((side, tick))
+    return prices
+
+
 def _quote_evidence(quote, now):
     item = quote.contract
     with ui.expansion(f"{item.symbol} · conId {item.con_id}").classes("w-full"):
@@ -170,18 +183,26 @@ def market_quote_card(candidate, underlying, now):
                   if (tick := quote.current_value(label, "", now)) is not None]
         if recent:
             ui.label(f"Latest receipt {_when(max(recent))}").classes("st-muted text-xs")
+        expired = _expired_prices(quote, now)
+        if expired:
+            ui.label("Last received prices · Reference only").classes("st-muted text-sm")
         with ui.element("div").classes("st-market-marks"):
-            _mark(f"Bid / Ask · {item.currency}", _price_pair(candidate),
-                  f"Size {quantity_amount(candidate.bid_size)} / {quantity_amount(candidate.ask_size)} contracts"
-                  if candidate.bid_size is not None or candidate.ask_size is not None else None)
-            _mark(f"Spread · {item.currency}", quantity_amount(candidate.spread), _percent(candidate.spread_percent))
-            _mark("IBKR delta", _delta(candidate.delta))
-            _mark("IBKR implied volatility", _iv(candidate.iv))
-            if item.right == "P" and candidate.break_even is not None:
-                _mark("Bid-based put break-even / share", _price(candidate.break_even, item.currency))
-            elif item.right == "C" and candidate.called_away is not None:
-                _mark("Strike + bid / share", _price(candidate.called_away, item.currency),
-                      "Option-only short call break-even")
+            if expired:
+                for side, tick in expired:
+                    _mark(f"Last {side.lower()} · {item.currency}", quantity_amount(tick.value),
+                          f"Received {_when(tick.received)}")
+            else:
+                _mark(f"Bid / Ask · {item.currency}", _price_pair(candidate),
+                      f"Size {quantity_amount(candidate.bid_size)} / {quantity_amount(candidate.ask_size)} contracts"
+                      if candidate.bid_size is not None or candidate.ask_size is not None else None)
+                _mark(f"Spread · {item.currency}", quantity_amount(candidate.spread), _percent(candidate.spread_percent))
+                _mark("IBKR delta", _delta(candidate.delta))
+                _mark("IBKR implied volatility", _iv(candidate.iv))
+                if item.right == "P" and candidate.break_even is not None:
+                    _mark("Bid-based put break-even / share", _price(candidate.break_even, item.currency))
+                elif item.right == "C" and candidate.called_away is not None:
+                    _mark("Strike + bid / share", _price(candidate.called_away, item.currency),
+                          "Option-only short call break-even")
         if candidate.status:
             ui.label(candidate.status).classes("st-muted text-sm")
         if underlying is not None:
@@ -355,7 +376,7 @@ def show_market(anchors=(), *, initial=None, wheel=None, on_select=None):
         position = position_summary(anchor, candidates[0], underlying, now) if anchor and candidates else None
         states = tuple((_quote_caption(quote, now), tuple(key for key, tick in quote.values.items()
                        if tick.value is not None and not tick.stale(quote.generation, now))) for quote in quotes)
-        state = (anchor, tuple(candidates), position, states, was_comparison)
+        state = (anchor, tuple(candidates), position, states, was_comparison, invalidated)
         if state == last_state:
             return
         last_state = state
