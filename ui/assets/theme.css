@@ -218,3 +218,10 @@ body.body--dark .border-red-200 { border-color: #674151; }
     .st-controls .q-field { max-width: 100%; }
     .st-chart { height: 225px; }
 }
+
+@media (max-width: 490px) {
+    .st-risk-tabs .q-tabs__content { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .st-risk-tabs .q-tab { min-width: 0; padding: 0 4px; }
+    .st-risk-tabs .q-tab__label { font-size: .8rem; line-height: 1.2; white-space: normal; }
+    .st-risk-tabs .q-tabs__arrow { display: none; }
+}

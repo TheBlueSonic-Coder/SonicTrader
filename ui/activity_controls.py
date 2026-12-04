@@ -69,7 +69,7 @@ def activity_header(source: SourceView, on_theme: Callable[[bool], None] | None 
                 links = [
                     ("Dashboard", "/"), ("Equities", "/equities"), ("Options", "/options"),
                     ("Strategies", "/strategies"), ("Income", "/income"), ("Insights", "/insights"),
-                    ("Activity", "/broker-activity"),
+                    ("Risk", "/risk"), ("Activity", "/broker-activity"),
                 ]
                 if source.mode is SourceMode.STANDALONE:
                     links.append(('Import Flex', '/import-flex'))

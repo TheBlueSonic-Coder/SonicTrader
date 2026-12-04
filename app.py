@@ -10,6 +10,7 @@ from ui.income import income_page
 from ui.insights import insights_page
 from ui.options_pnl import options_pnl_page
 from ui.realised_pnl import realised_pnl_page
+from ui.risk import risk_page
 from ui.strategies import strategies_page
 
 app.add_static_files("/brand", Path(__file__).resolve().parent / "ui" / "assets")
@@ -19,6 +20,7 @@ ui.page("/", response_timeout=10.0)(dashboard_page)
 ui.page("/broker-activity", response_timeout=10.0)(broker_activity_page)
 ui.page("/income", response_timeout=10.0)(income_page)
 ui.page("/insights", response_timeout=10.0)(insights_page)
+ui.page("/risk", response_timeout=10.0)(risk_page)
 ui.page("/equities", response_timeout=10.0)(realised_pnl_page)
 ui.page("/realised-pnl", response_timeout=10.0)(realised_pnl_page)
 ui.page("/options", response_timeout=10.0)(options_pnl_page)

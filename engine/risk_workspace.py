@@ -1,0 +1,59 @@
+"""Source-scoped orchestration for the production Risk workspace."""
+
+from datetime import date
+from functools import lru_cache, partial
+
+from engine.insight_metrics import Filters
+from engine.insights import load_insights
+from engine.options_pnl import load_options_pnl
+from engine.risk_assignment import assignment_followthrough
+from engine.risk_behaviour import behaviour_report
+from engine.risk_expiry import expiry_crowding
+from engine.risk_holdings import load_pretrade_holdings, pretrade_holdings
+from engine.risk_performance import risk_intelligence
+from engine.risk_pretrade import PutProposal, review_pretrade
+from engine.risk_pretrade_context import resolve_underlying
+from engine.risk_tail import summarize_tail
+from engine.statement_coverage import DateRange
+
+
+class RiskWorkspace:
+    """Reuse projections for one loaded source without sharing them across revisions."""
+
+    def __init__(self, *, history, ownership_path):
+        self.history = history
+        self._insights = lru_cache(maxsize=3)(partial(load_insights, history=history, ownership_path=ownership_path))
+        self._options = lru_cache(maxsize=3)(partial(load_options_pnl, history=history))
+        self._holdings = lru_cache(maxsize=3)(
+            partial(load_pretrade_holdings, history=history, ownership_path=ownership_path)
+        )
+        self._performance = lru_cache(maxsize=6)(self._risk_performance)
+        self.expiry = lru_cache(maxsize=8)(self._expiry)
+        self.research = lru_cache(maxsize=12)(self._research)
+
+    def _expiry(self, day: date, currency: str):
+        return expiry_crowding(self._options(as_of=day), as_of=day, currency=currency, statements=self.history[1])
+
+    def _risk_performance(self, day, currency, scope):
+        return risk_intelligence(self._insights(as_of=day), currency=currency, scope=scope)
+
+    def _research(self, day, currency, selected, scope, pattern, split):
+        if selected in ("drawdown", "sizing"):
+            return self._performance(day, currency, scope)
+        model = self._insights(as_of=day)
+        if selected == "tail":
+            return summarize_tail(model.report(Filters(currency, scope, DateRange(end=day))))
+        if selected == "assignments":
+            return assignment_followthrough(model, currency=currency)
+        if selected == "behaviour":
+            return behaviour_report(model, currency=currency, pattern=pattern, split=split)
+        raise ValueError("Choose a Risk research view.")
+
+    def pretrade(self, day, currency, entered, expiry, strike, contracts, premium):
+        identity = resolve_underlying(self.history, day, entered)
+        proposal = PutProposal(currency, expiry, strike, contracts, identity.conid, premium)
+        review = review_pretrade(self.expiry(day, currency), proposal)
+        holdings = None if identity.conid is None else pretrade_holdings(
+            self._holdings(as_of=day), underlying=identity.conid, currency=currency,
+        )
+        return review, holdings, identity
