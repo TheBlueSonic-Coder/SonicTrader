@@ -19,7 +19,8 @@ from engine.strategy_holdings import HoldingLot
 from engine.strategy_management import load_management
 from repository.ibkr_api import AccountBook, IBKRAdapter, Instrument, MarketValue, Quote
 from repository.sonictax_snapshot import read_history
-from ui.live_market import _expired_prices, _quote_caption
+from ui.live_market import _quote_caption, expired_price_receipts
+from ui.risk_exposure import PretradeDraft
 from test_options_pnl import option
 from test_realised_pnl import FRIDAY, MONDAY, NEXT_FRIDAY, THURSDAY, database, day, statement
 
@@ -61,17 +62,34 @@ def test_expired_prices_keep_receipts_for_display_only():
     _obs(quote, "Bid", ".80")
     _obs(quote, "Ask", ".90")
 
-    assert _expired_prices(quote, NOW + 59.99) == []
-    assert _expired_prices(quote, NOW + 60) == [
+    assert expired_price_receipts(quote, NOW + 59.99) == []
+    assert expired_price_receipts(quote, NOW + 60) == [
         ("Bid", quote.values["Bid", ""]), ("Ask", quote.values["Ask", ""]),
     ]
     assert quote.current_value("Bid", "", NOW + 60) is None
-    assert _expired_prices(quote, float("inf")) == []
+    assert expired_price_receipts(quote, float("inf")) == []
 
     _obs(quote, "Ask", ".90", delayed=True)
-    assert _expired_prices(quote, NOW + 60) == [("Bid", quote.values["Bid", ""])]
+    assert expired_price_receipts(quote, NOW + 60) == [("Bid", quote.values["Bid", ""])]
     quote.invalidate()
-    assert _expired_prices(quote, NOW + 60) == []
+    assert expired_price_receipts(quote, NOW + 60) == []
+
+
+def test_failed_refresh_withholds_even_a_recent_quote_and_preserves_manual_draft():
+    option = _put(underlying_id=100)
+    _obs(option, "Bid", ".80")
+    _obs(option, "Ask", ".90")
+    selection = MarketSelection(option, _stock(), 0)
+    draft = PretradeDraft(selection=selection)
+    draft.field_values("premium", "USD")["premium"] = "0.25"
+    draft.last_quote_prices = (("Bid", option.values["Bid", ""]),)
+    assert draft.quoted_premium("Bid", currency="USD", now=NOW, generation=0).value == D(".80")
+
+    draft.quote_refresh_error = "Request timed out"
+    assert draft.quoted_premium("Bid", currency="USD", now=NOW, generation=0) is None
+    assert draft.last_quote_prices[0][1].value == D(".80")
+    assert draft.field_values("premium", "USD")["premium"] == "0.25"
+    assert draft.selection is selection
 
 
 def test_put_comparison_uses_bid_and_gross_strike_cash():
@@ -269,8 +287,6 @@ def test_unusable_receipts_are_never_reused_as_risk_premium(defect):
 
 
 def test_manual_risk_prices_keep_their_original_currency_and_contract():
-    from ui.risk_exposure import PretradeDraft
-
     draft = PretradeDraft()
     draft.field_values("strike", "USD")["strike"] = "51"
     draft.field_values("premium", "USD")["premium"] = ".40"

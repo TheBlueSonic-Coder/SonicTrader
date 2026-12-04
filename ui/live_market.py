@@ -92,7 +92,7 @@ def _price_pair(candidate):
     return f"{quantity_amount(candidate.bid)} / {quantity_amount(candidate.ask)}"
 
 
-def _expired_prices(quote, now):
+def expired_price_receipts(quote, now):
     if not isfinite(now) or _quote_state(quote, now) != "Stale prices":
         return []
     prices = []
@@ -172,7 +172,7 @@ def _wheel_card(wheel):
         )
 
 
-def market_quote_card(candidate, underlying, now):
+def market_quote_card(candidate, underlying, now, *, stale_prices=()):
     quote, item = candidate.quote, candidate.quote.contract
     with panel("IBKR option quote"):
         symbol = underlying.contract.symbol if underlying is not None else item.symbol
@@ -183,7 +183,7 @@ def market_quote_card(candidate, underlying, now):
                   if (tick := quote.current_value(label, "", now)) is not None]
         if recent:
             ui.label(f"Latest receipt {_when(max(recent))}").classes("st-muted text-xs")
-        expired = _expired_prices(quote, now)
+        expired = stale_prices or expired_price_receipts(quote, now)
         if expired:
             ui.label("Last received prices · Reference only").classes("st-muted text-sm")
         with ui.element("div").classes("st-market-marks"):
