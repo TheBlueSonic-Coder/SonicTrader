@@ -35,6 +35,10 @@ def _iv(value):
     return _NO_VALUE if value is None else f"{value:.2%}"
 
 
+def _delta(value):
+    return _NO_VALUE if value is None else f"{value:.3f}"
+
+
 def _price(value, currency):
     return _NO_VALUE if value is None else f"{currency} {quantity_amount(value)}"
 
@@ -103,7 +107,12 @@ def _quote_evidence(quote, now):
             return
         rows = []
         for index, ((label, source), tick) in enumerate(sorted(quote.values.items())):
-            value = _iv(tick.value) if label == "Implied volatility" else quantity_amount(tick.value)
+            if label == "Delta":
+                value = _delta(tick.value)
+            elif label == "Implied volatility":
+                value = _iv(tick.value)
+            else:
+                value = quantity_amount(tick.value)
             if tick.value is None:
                 status = "Unavailable"
             elif tick.stale(quote.generation, now):
@@ -166,7 +175,7 @@ def market_quote_card(candidate, underlying, now):
                   f"Size {quantity_amount(candidate.bid_size)} / {quantity_amount(candidate.ask_size)} contracts"
                   if candidate.bid_size is not None or candidate.ask_size is not None else None)
             _mark(f"Spread · {item.currency}", quantity_amount(candidate.spread), _percent(candidate.spread_percent))
-            _mark("IBKR delta", quantity_amount(candidate.delta))
+            _mark("IBKR delta", _delta(candidate.delta))
             _mark("IBKR implied volatility", _iv(candidate.iv))
             if item.right == "P" and candidate.break_even is not None:
                 _mark("Bid-based put break-even / share", _price(candidate.break_even, item.currency))
@@ -233,7 +242,7 @@ def _comparison(candidates, now, wheel, underlying, on_select, label):
     first = candidates[0].quote.contract
     gaps = {row.quote.contract.con_id: wheel_gap(wheel, row, underlying) for row in candidates} if wheel else {}
     columns = [("strike", "Strike", "right"), ("feed", "Feed / receipt", "left"), ("quote", "Bid / Ask", "right"),
-               ("spread", "Spread", "right"), ("delta", "Delta", "right"),
+               ("spread", "Spread", "right"), ("spread_percent", "Spread %", "right"), ("delta", "Delta", "right"),
                ("credit", "Bid credit / contract", "right")]
     if first.right == "P":
         columns.extend([("yield", "Credit / strike cash", "right"), ("outcome", "Break-even / share", "right")])
@@ -251,7 +260,9 @@ def _comparison(candidates, now, wheel, underlying, on_select, label):
                      "display_strike": f"{item.strike} · Selected" if candidate is candidates[0] else item.strike,
                      "feed": _quote_caption(candidate.quote, now), "quote": _price_pair(candidate),
                      "spread": candidate.spread, "display_spread": quantity_amount(candidate.spread),
-                     "delta": candidate.delta, "display_delta": quantity_amount(candidate.delta),
+                     "spread_percent": float(candidate.spread_percent) if candidate.spread_percent is not None else None,
+                     "display_spread_percent": _percent(candidate.spread_percent),
+                     "delta": candidate.delta, "display_delta": _delta(candidate.delta),
                      "credit": candidate.gross_credit, "display_credit": money(candidate.gross_credit, item.currency),
                      "yield": candidate.credit_percent, "display_yield": _percent(candidate.credit_percent),
                      "outcome": outcome, "display_outcome": _price(outcome, item.currency),
@@ -266,7 +277,8 @@ def _comparison(candidates, now, wheel, underlying, on_select, label):
         investor_table(fields, rows, pagination=0, action=on_select, label=label)
         text = ("Put break-even is strike less bid. Credit / strike cash uses gross strike cash."
                 if first.right == "P" else "If called away is strike plus bid per share.")
-        ui.label(f"Bid-based estimates exclude fees. {text} Quotes can change before execution.").classes("st-muted text-sm")
+        ui.label(f"Spread % uses the bid/ask midpoint. Bid-based estimates exclude fees. {text} "
+                 "Quotes can change before execution.").classes("st-muted text-sm")
 
 
 def show_market(anchors=(), *, initial=None, wheel=None, on_select=None):
