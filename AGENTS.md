@@ -56,17 +56,31 @@ Avoid repeating completed investigations unless existing evidence is insufficien
 
 ## Specialists and independent review
 
-The original SonicTrade Agency Lab briefs are tracked in [docs/specialists](docs/specialists/). Use them as project guidance when briefing a matching catalogue role or another available subagent.
+Codex discovers the native custom agents in [`.codex/agents/`](.codex/agents/) for a trusted checkout. When delegating to one of these specialists, use its registered name.
 
-| Specialist | Intended responsibility |
+| Registered agent name | Responsibility |
 | --- | --- |
-| [Analytics Reporter](docs/specialists/analytics-reporter.toml) | Investigate trading questions, establish the verified sample and reproduce financial measures with explicit denominators, exclusions and assumptions. |
-| [Data Visualization Engineer](docs/specialists/data-visualization-engineer.toml) | Choose honest chart encodings, scales, units and interactions for the trader's question. Make results interpretable without relying on colour or hover. |
-| [Evidence Collector](docs/specialists/evidence-collector.toml) | Exercise the actual NiceGUI routes in a local browser, pair screenshots with assertions or recorded outcomes, and report reproducible issues and untested scope. |
-| [Reality Checker](docs/specialists/reality-checker.toml) | Independently reproduce key calculations, challenge evidence and coverage assumptions, and verify implementation boundaries and reported results. |
-| [Performance Benchmarker](docs/specialists/performance-benchmarker.toml) | Compare relevant baselines under comparable conditions and measure cold projection, warm aggregation and browser latency separately. Report sample counts, medians and observed ranges. |
+| `Analytics Reporter` | Establish the verified trading sample and reproduce economic measures with explicit denominators, exclusions and assumptions. |
+| `Data Visualization Engineer` | Choose chart encodings, scales, units and interactions that answer a trader's question and remain interpretable without colour or hover. |
+| `Evidence Collector` | Exercise actual NiceGUI routes in local Chromium and pair screenshots with assertions or recorded outcomes. Report reproducible issues and untested scope. |
+| `Reality Checker` | Independently reproduce calculations, challenge evidence and coverage assumptions, and verify implementation boundaries and reported results. |
+| `Performance Benchmarker` | Measure cold projection, warm aggregation and browser latency separately against comparable baselines. Report sample counts, medians and observed ranges. |
+| `Brand Guardian` | Maintain brand identity and consistency across products and materials. |
+| `Experiment Tracker` | Plan and track experiments, define hypotheses and success measures, and record results and decisions. |
+| `Grant Writer` | Research funding opportunities and draft proposals, budget narratives and grant reports. |
+| `Image Prompt Engineer` | Develop and refine prompts for image generation. |
+| `Inclusive Visuals Specialist` | Review and guide culturally accurate, inclusive representation in imagery. |
+| `Persona Walkthrough Specialist` | Walk through a digital journey from a defined persona's perspective and identify friction. |
+| `Prompt Engineer` | Design, test and refine prompts and instructions for language models. |
+| `Software Architect` | Evaluate system boundaries, integration design and architectural trade-offs. |
+| `UI Designer` | Design accessible interface components, layouts and design systems. |
+| `UI Finish-Gate Reviewer` | Review an implemented interface against its design contract and concrete product evidence. |
+| `UX Architect` | Specify interaction structure and implementation guidance for layouts, CSS and components. |
+| `UX Researcher` | Plan user research and interpret usability findings. |
+| `Visual Storyteller` | Structure visual narratives and communicate findings through presentations and multimedia. |
+| `Whimsy Injector` | Design playful interactions and moments of delight where they serve the product. |
 
-The coordinating Codex agent may select and delegate to the specialists that fit an assignment. A task can use none, one or several. Write an assignment-specific brief with the question, allowed sources, file ownership, expected evidence and scope of review. Catalogue roles can complement the Lab briefs. For example, use UI Designer for component and layout work or Software Architect for integration design.
+The coordinating Codex agent may use none, one or several specialists according to the assignment. For any delegation, give the agent the question, allowed sources, file ownership, expected evidence and scope of review.
 
 Where practical, have someone other than the implementer independently verify material calculation, behaviour or performance claims. Use controlled fixtures or independently computed expected results and record what the review covered. If roles must overlap, describe the verification that was performed and identify any remaining gaps.
 

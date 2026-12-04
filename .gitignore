@@ -2,7 +2,10 @@
 __pycache__/
 *.py[cod]
 /.pytest_cache/
-/.codex/
+/.codex/*
+!/.codex/agents/
+/.codex/agents/*
+!/.codex/agents/*.toml
 /graphify-out/
 
 # Local evidence and application state
